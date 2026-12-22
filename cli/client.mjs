@@ -177,6 +177,9 @@ async function searchFolders({body, cursor}) {
   // all rows by Date can skip messages when a sender's clock is wrong.
   const messages = [];
   while (messages.length < limit) {
+    // A server cap or attachment filter can hide a newer candidate. Resume
+    // with the next page before emitting more rows from other folders.
+    if (pages.some(({page, used}) => used === page.messages.length && page.nextBeforeUid != null)) break;
     let best;
     let latest = -Infinity;
     for (const entry of pages) {

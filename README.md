@@ -126,7 +126,12 @@ Copies in different folders retain separate IDs.
 
 Repeat the same search with `--cursor TOKEN` using the printed token or JSON
 `nextCursor`. Continue until it is null, even after an empty attachment-filtered
-page. If `partial` is true, check `folders` for errors. The next page retries
+page. Pages can end early when one folder hits the server limit. For searches
+spanning UTC midnight, use a fixed `--after` date since `--last-days` rolls
+forward. `attachmentUnknownCount` counts candidates examined during this
+request and can include candidates examined again on later pages.
+
+If `partial` is true, check `folders` for errors. The next page retries
 failed folders. Use `--before-uid` only for single-folder searches.
 
 The token grants full owner access. Configuration stores it in plain text

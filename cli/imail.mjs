@@ -25,7 +25,7 @@ function format(data, request) {
     } else {
       rows.push(`${rows.length} shown, ${data.total} ${label}`);
     }
-    if (data.attachmentUnknownCount) rows.push("Unknown attachment status on this page: " + data.attachmentUnknownCount);
+    if (data.attachmentUnknownCount) rows.push("Unknown attachment status among candidates checked: " + data.attachmentUnknownCount);
     if (data.window?.clipped) rows.push("Search clipped to " + data.window.after + " onward");
     if (data.nextBeforeUid) rows.push("Next page with --before-uid " + data.nextBeforeUid);
     return rows.join("\n");

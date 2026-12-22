@@ -197,7 +197,8 @@ it("merges UID streams with a global limit and never loses deferred rows", async
 it("retries failed folders and advances empty filtered pages without replaying exhausted folders", async () => {
   const args = ["search","--all-folders","--has-attachment"];
   let failed = false;
-  mockFolders(["INBOX","Archive","Sent"], ({mailbox,beforeUid}) => {
+  mockFolders(["INBOX","Archive","Sent","Empty"], ({mailbox,beforeUid}) => {
+    if (mailbox === "Empty") return {messages:[]};
     if (mailbox === "Archive" && !failed) {
       failed = true;
       return Response.json({error:{code:"imap_error"}},{status:502});
@@ -206,11 +207,12 @@ it("retries failed folders and advances empty filtered pages without replaying e
     return {messages:[{uid:3}]};
   });
   const first = await execute(command(args));
-  expect(first).toMatchObject({partial:true,attachmentUnknownCount:1,messages:[{mailbox:"Sent"}]});
+  expect(first).toMatchObject({partial:true,attachmentUnknownCount:1,messages:[]});
   expect(first.folders).toContainEqual({mailbox:"Archive",error:"imap_error"});
   const second = await execute(command([...args,"--cursor",first.nextCursor]));
   expect(second).toMatchObject({partial:false,nextCursor:null});
-  expect(second.messages.map(m=>m.mailbox)).toEqual(["Archive","INBOX"]);
+  expect(second.folders).toContainEqual({mailbox:"Empty",exhausted:true});
+  expect(second.messages.map(m=>m.mailbox)).toEqual(["Archive","INBOX","Sent"]);
 });
 
 it("rejects ambiguous folder options, malformed cursors and changed UIDVALIDITY", async () => {
@@ -224,4 +226,18 @@ it("rejects ambiguous folder options, malformed cursors and changed UIDVALIDITY"
   const first = await execute(command(args));
   uidValidity++;
   await expect(execute(command([...args,"--cursor",first.nextCursor]))).rejects.toThrow(/identity/);
+});
+
+it("defers older folders until a server-capped page has been continued", async () => {
+  const args = ["search","--all-folders","--limit","3"];
+  mockFolders(["INBOX","Archive"], ({mailbox,beforeUid}) => {
+    if (mailbox === "Archive") return {messages:[{uid:7,date:"2026-03-01"}]};
+    if (beforeUid === 3) return {messages:[{uid:2,date:"2026-03-02"}]};
+    return {messages:[{uid:3,date:"2026-03-03"}],nextBeforeUid:3};
+  });
+  const first = await execute(command(args));
+  expect(first.messages.map(m => m.uid)).toEqual([3]);
+  const second = await execute(command([...args,"--cursor",first.nextCursor]));
+  expect(second.messages.map(m => m.uid)).toEqual([2,7]);
+  expect(second.nextCursor).toBeNull();
 });
