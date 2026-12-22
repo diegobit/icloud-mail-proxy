@@ -447,12 +447,12 @@ export function buildServer(
     {
       description:
         "Search a mailbox for recent messages and return summaries (from/to/subject/date/size, " +
-        "seen/flagged/answered flag state, a hasAttachments boolean, plus the ids needed by " +
+        "seen/flagged/answered flag state, hasAttachments (true, false or null if unknown), plus the ids needed by " +
         "get_mail_message). Newest " +
         "first. `mailbox` must be one of the allowed mailboxes from list_mailboxes. " +
         "`after`/`before` are YYYY-MM-DD date bounds; a server-side maximum look-back window " +
         "always applies. Check window.clipped. UTF-8 search uses server word and prefix matching. " +
-        "`unseen: true` restricts results to unread messages. Attachment filtering applies after fetching a page and can return fewer than limit. `limit` is capped server-side. " +
+        "`unseen: true` restricts results to unread messages. Both attachment filters skip unknowns. Check attachmentUnknownCount on each page. `limit` is capped server-side. " +
         "To page through older results, pass the `nextBeforeUid` from the previous response " +
         "as `beforeUid`; a null `nextBeforeUid` means there are no older matches.",
       inputSchema: z.object({

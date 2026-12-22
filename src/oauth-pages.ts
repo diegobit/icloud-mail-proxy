@@ -3,7 +3,7 @@
 // everything goes through escapeHtml before it reaches the markup
 // (plans/oauth-mcp.md, step 3).
 
-import type { ResourceScope } from "./scopes";
+import { IMPLIES_READ, type ResourceScope } from "./scopes";
 
 export interface ClientFacts {
   clientName: string;
@@ -18,6 +18,7 @@ export interface ScopeChoice {
   label: string;
   detail: string;
   checked: boolean;
+  implies?: ResourceScope;
 }
 
 const SCOPE_COPY: Record<ResourceScope, { label: string; detail: string }> = {
@@ -79,11 +80,18 @@ export function scopeChoices(
 ): ScopeChoice[] {
   const requestedSet = new Set(requested);
   const anyRequested = enabled.some((scope) => requestedSet.has(scope));
-  return enabled.map((scope) => ({
-    scope,
-    ...SCOPE_COPY[scope],
-    checked: anyRequested ? requestedSet.has(scope) : scope.endsWith(":read"),
-  }));
+  return enabled.map((scope) => {
+    const implies = enabled.find(read => IMPLIES_READ[read]?.includes(scope));
+    const disclosure = implies === "mail:read"
+      ? " This also lets the app search and read messages and download allowed attachments."
+      : implies === "calendar:read" ? " This also lets the app read calendars and events." : "";
+    return {
+      scope, implies,
+      label: SCOPE_COPY[scope].label,
+      detail: SCOPE_COPY[scope].detail + disclosure,
+      checked: anyRequested ? requestedSet.has(scope) : scope.endsWith(":read"),
+    };
+  });
 }
 
 export function escapeHtml(value: string): string {
@@ -126,6 +134,11 @@ const STYLE = `
   label.scope { display: flex; gap: .5rem; font-weight: 400; }
   label.scope input { margin-top: .25rem; }
   label.scope span { line-height: 1.4; }
+  label.scope[data-included] { display: none; }
+  ${Object.keys(IMPLIES_READ).map(read => `
+  fieldset:has([data-implies="${read}"] input:checked) [data-explicit="${read}"] { display: none; }
+  fieldset:has([data-implies="${read}"] input:checked) label[data-included="${read}"] { display: flex; }
+  `).join("")}
   input[type=password] { font: inherit; padding: .5rem .75rem; border: 1px solid #999;
                          border-radius: 8px; }
   .buttons { display: flex; gap: .75rem; }
@@ -206,15 +219,19 @@ export function consentPage(options: {
   scopes: readonly ScopeChoice[];
 }): string {
   const { client, handle, epoch, scopes } = options;
-  const choices = scopes
-    .map(
-      (choice) =>
-        `<label class="scope"><input type="checkbox" name="scope" value="${escapeHtml(choice.scope)}"` +
-        `${choice.checked ? " checked" : ""}>` +
-        `<span><strong>${escapeHtml(choice.label)} (${escapeHtml(choice.scope)})</strong><br>` +
-        `${escapeHtml(choice.detail)}</span></label>`,
-    )
-    .join("\n");
+  // Keep the owner's independent read choice intact when a write is toggled.
+  // The disabled indicator never submits a scope on behalf of the owner.
+  const choices = scopes.map(choice => {
+    const scope = escapeHtml(choice.scope);
+    const label = `<strong>${escapeHtml(choice.label)} (${scope})</strong>`;
+    const dependency = choice.implies ? ` data-implies="${escapeHtml(choice.implies)}"` : "";
+    const explicit = `<label class="scope" data-explicit="${scope}"${dependency}>` +
+      `<input type="checkbox" name="scope" value="${scope}"${choice.checked ? " checked" : ""}>` +
+      `<span>${label}<br>${escapeHtml(choice.detail)}</span></label>`;
+    if (!IMPLIES_READ[choice.scope]) return explicit;
+    return explicit + `<label class="scope" data-included="${scope}"><input type="checkbox" checked disabled>` +
+      `<span>${label}<br>Included with your selected permissions. Clear the related write permissions to change this choice.</span></label>`;
+  }).join("\n");
   return page(
     "Approve access",
     `<h1>Approve access</h1>

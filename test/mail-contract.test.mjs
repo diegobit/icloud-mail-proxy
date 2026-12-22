@@ -72,3 +72,28 @@ it("keeps CLI draft, reply, forward and send on their intended routes", async ()
   expect((await run("send",...args)).status).toBe(200);
   expect(send).toHaveBeenCalledTimes(3);
 });
+
+it("excludes unknown attachment states from both filters and reports incomplete coverage", async () => {
+  const {run, session} = fixture();
+  const structures = [
+    '("application" "pdf" ("name") NIL NIL "base64" 12)',
+    '("application" "pdf" NIL NIL NIL "base64" 12 NIL "broken")',
+    null, "()", "(broken)", '("text" "plain" NIL NIL NIL "7bit" 42 1',
+    '("text" "plain" NIL NIL NIL "7bit" 42 1)',
+    '("application" "pdf" ("name" "test.pdf") NIL NIL "base64" 24)',
+  ];
+  session.uidSearch.mockResolvedValue(structures.map((_, i) => i+1));
+  session.fetchEnvelopes = async () => structures.map((bodyStructure, i) => ({
+    uid:i+1, flags:[], headerBytes:new Uint8Array(), bodyStructure,
+  }));
+  for (const [filters, expected] of [
+    [[], [true, false, null, null, null, null, null, null]],
+    [["--has-attachment"], [true]],
+    [["--no-attachment"], [false]],
+  ]) {
+    const page = await (await run("search", ...filters)).json();
+    expect(page.messages.map(m => m.hasAttachments)).toEqual(expected);
+    expect(page.attachmentUnknownCount).toBe(6);
+    expect(page.total).toBe(8);
+  }
+});

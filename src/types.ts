@@ -91,8 +91,8 @@ export interface MessageSummary {
   flagged: boolean;
   answered: boolean;
   // True when the message's BODYSTRUCTURE reports at least one attachment part;
-  // false when there are none or the structure could not be parsed.
-  hasAttachments: boolean;
+  // false when there are none, null when classification was impossible.
+  hasAttachments: boolean | null;
 }
 
 export interface AttachmentInfo {
@@ -146,6 +146,7 @@ export interface SearchParams {
 }
 
 export interface SearchResult {
+  attachmentUnknownCount: number;
   window: { after: string; before: string | null; clipped: boolean };
   mailbox: string;
   uidValidity: number;

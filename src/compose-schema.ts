@@ -31,5 +31,6 @@ export const requestIdField = z
 /** Compose fields plus requestId, for draft REST/MCP/CLI only. */
 export const draftComposeFields = {
   ...composeFields,
+  bcc: composeFields.bcc.describe("Bcc recipients are visible in the saved draft’s Bcc header."),
   requestId: requestIdField.optional(),
 };

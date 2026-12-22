@@ -133,3 +133,8 @@ describe("draft compose schema", () => {
     expect(requestIdField.safeParse("x".repeat(200)).success).toBe(true);
   });
 });
+
+it("documents Bcc visibility separately for the draft and send MCP schemas", () => {
+  expect(draftComposeFields.bcc.description).toContain("visible in the saved draft");
+  expect(composeFields.bcc.description).toContain("envelope only");
+});

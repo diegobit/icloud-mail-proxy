@@ -16,6 +16,7 @@ function format(data) {
     const rows = data.messages.map(m =>
       [m.id, m.date, m.seen ? " " : "*", m.from.map(f => f.address).join(", "), m.subject].map(field).join("\t"));
     rows.push(`${rows.length} shown, ${data.total} matches`);
+    if (data.attachmentUnknownCount) rows.push("Unknown attachment status on this page: " + data.attachmentUnknownCount);
     if (data.window?.clipped) rows.push("Search clipped to " + data.window.after + " onward");
     if (data.nextBeforeUid) rows.push("Next page with --before-uid " + data.nextBeforeUid);
     return rows.join("\n");

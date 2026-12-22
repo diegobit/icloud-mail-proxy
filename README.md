@@ -395,8 +395,9 @@ filters the fetched page, so even an empty page may have a next cursor.
 `unseen: true`
 restricts results to unread messages; each summary also carries `seen` /
 `flagged` / `answered` booleans reflecting the message's IMAP flags at search
-time, and a `hasAttachments` boolean derived from the message's
-`BODYSTRUCTURE` (false when there are none or the structure can't be parsed).
+time. `hasAttachments` is true or false for known results and null when
+`BODYSTRUCTURE` is missing or unreadable. Both attachment filters exclude
+unknowns. `attachmentUnknownCount` counts them on the fetched page before filtering.
 A message's identity is the
 composite `(mailbox, uidValidity, uid)`; `uid` alone is only meaningful
 together with the `uidValidity` it was returned with.
@@ -887,7 +888,9 @@ asks for the API token once per connector and binds the grant to it. The
 consent page offers the scopes this deployment has enabled — `mail:read`,
 `mail:modify`, `mail:trash` and `mail:send`, plus `calendar:read`,
 `calendar:write`, `calendar:delete` and `contacts:read` — preselected with what the client
-requested, and the owner may deselect. The stored grant can only narrow that
+requested, and the owner may deselect. Selecting a write permission shows
+its required read access as checked and locked. Clearing all writes for that
+domain restores the independent read choice. The stored grant can only narrow that
 offer. Each scope reaches only its own tools (see the table under
 [Calendars](#calendars)): `mail:read` only reads; `mail:modify` marks read,
 archives, restores and saves drafts; `mail:trash` moves to the trash; and

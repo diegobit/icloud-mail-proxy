@@ -171,18 +171,18 @@ function attachmentByteLength(content: ArrayBuffer | Uint8Array | string): numbe
 
 /**
  * Decide whether a message has attachments from its raw BODYSTRUCTURE text.
- * Parsing is best-effort: any malformed or missing structure yields false
+ * Parsing is best-effort: any malformed or missing structure yields null
  * rather than failing the whole search.
  */
-function hasAttachmentsFromBodyStructure(bodyStructure: string | null): boolean {
-  if (!bodyStructure) return false;
+function hasAttachmentsFromBodyStructure(bodyStructure: string | null): boolean | null {
+  if (!bodyStructure) return null;
   try {
     const nodes = parseImapList(bodyStructure);
     const first = nodes[0];
-    if (!Array.isArray(first)) return false;
+    if (nodes.length !== 1 || !Array.isArray(first)) return null;
     return listAttachments(parseBodyStructure(first)).length > 0;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -255,15 +255,13 @@ export async function searchMail(env: Env, params: SearchParams): Promise<Search
 
       const envelopes = await session.fetchEnvelopes(selected);
       const messages: MessageSummary[] = [];
+      let attachmentUnknownCount = 0;
       for (const env0 of envelopes) {
         // hasAttachment is not an IMAP SEARCH key: it filters the fetched
         // page, so a page can hold fewer than `limit` messages.
-        if (
-          params.hasAttachment !== undefined &&
-          hasAttachmentsFromBodyStructure(env0.bodyStructure) !== params.hasAttachment
-        ) {
-          continue;
-        }
+        const hasAttachments = hasAttachmentsFromBodyStructure(env0.bodyStructure);
+        if (hasAttachments === null) attachmentUnknownCount++;
+        if (params.hasAttachment !== undefined && hasAttachments !== params.hasAttachment) continue;
         const parsed = await parseEmail(ensureHeaderTerminator(env0.headerBytes));
         const flags = env0.flags.map((f) => f.toLowerCase());
         messages.push({
@@ -278,7 +276,7 @@ export async function searchMail(env: Env, params: SearchParams): Promise<Search
           seen: flags.includes("\\seen"),
           flagged: flags.includes("\\flagged"),
           answered: flags.includes("\\answered"),
-          hasAttachments: hasAttachmentsFromBodyStructure(env0.bodyStructure),
+          hasAttachments,
         });
       }
       messages.sort((a, b) => b.uid - a.uid);
@@ -292,6 +290,7 @@ export async function searchMail(env: Env, params: SearchParams): Promise<Search
           clipped: requestedAfter !== null && requestedAfter < minAfter,
         },
         total,
+        attachmentUnknownCount,
         messages,
         nextBeforeUid,
       };

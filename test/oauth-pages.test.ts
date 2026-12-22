@@ -166,3 +166,16 @@ describe("htmlHeaders", () => {
     expect(headers["Referrer-Policy"]).toBe("no-referrer");
   });
 });
+
+it("discloses and renders implied read access for every write choice", () => {
+  for (const scope of ["mail:modify", "mail:trash", "mail:send", "calendar:write", "calendar:delete"] as const) {
+    const read = scope.startsWith("mail") ? "mail:read" : "calendar:read";
+    const choices = scopeChoices([read, scope], [scope]);
+    const html = consentPage({client: CLIENT, handle:"h", epoch:"e", scopes:choices});
+    expect(html).toContain(`data-implies="${read}"`);
+    expect(html).toContain(`data-included="${read}"`);
+    expect(html).toContain('type="checkbox" checked disabled');
+    expect(choices[1].detail).toContain(read === "mail:read" ? "download allowed attachments" : "read calendars and events");
+    expect(html).not.toContain("<script");
+  }
+});

@@ -53,7 +53,7 @@ export function authorityOf(
 }
 
 /** The scopes that also grant a read scope; nothing else is implied. */
-const IMPLIES_READ: Partial<Record<ResourceScope, readonly ResourceScope[]>> = {
+export const IMPLIES_READ: Partial<Record<ResourceScope, readonly ResourceScope[]>> = {
   "mail:read": ["mail:modify", "mail:trash", "mail:send"],
   "calendar:read": ["calendar:write", "calendar:delete"],
 };

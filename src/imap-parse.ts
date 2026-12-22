@@ -395,12 +395,12 @@ export function parseImapList(text: string): ImapListNode[] {
       }
       if (c === '"') {
         pos++;
-        break;
+        return out;
       }
       out += c;
       pos++;
     }
-    return out;
+    throw new ImapParseError("unterminated quoted string");
   }
 
   function parseAtom(): string | null {
@@ -424,7 +424,8 @@ export function parseImapList(text: string): ImapListNode[] {
       if (c === "(") {
         pos++; // opening paren
         const inner = parseNodes();
-        if (text[pos] === ")") pos++; // closing paren
+        if (text[pos] !== ")") throw new ImapParseError("unterminated list");
+        pos++;
         nodes.push(inner);
       } else if (c === '"') {
         nodes.push(parseQuoted());
@@ -435,7 +436,9 @@ export function parseImapList(text: string): ImapListNode[] {
     return nodes;
   }
 
-  return parseNodes();
+  const nodes = parseNodes();
+  if (pos !== text.length) throw new ImapParseError("unexpected closing parenthesis");
+  return nodes;
 }
 
 /** A non-multipart body part. */
@@ -471,7 +474,7 @@ function asStringOrNull(node: ImapListNode | undefined): string | null {
 }
 
 function asNumber(node: ImapListNode | undefined): number | null {
-  if (typeof node !== "string") return null;
+  if (typeof node !== "string" || !/^\d+$/.test(node)) return null;
   const n = Number(node);
   return Number.isSafeInteger(n) ? n : null;
 }
@@ -479,13 +482,13 @@ function asNumber(node: ImapListNode | undefined): number | null {
 /** Parse a `("KEY" "VAL" ...)` parameter list into a map with lowercased keys. */
 function parseParamList(node: ImapListNode | undefined): Record<string, string> {
   const out: Record<string, string> = {};
-  if (!Array.isArray(node)) return out;
-  for (let i = 0; i + 1 < node.length; i += 2) {
+  if (node == null) return out;
+  if (!Array.isArray(node) || node.length % 2 !== 0) throw new ImapParseError("invalid body parameters");
+  for (let i = 0; i < node.length; i += 2) {
     const key = node[i];
     const val = node[i + 1];
-    if (typeof key === "string" && typeof val === "string") {
-      out[key.toLowerCase()] = val;
-    }
+    if (typeof key !== "string" || typeof val !== "string") throw new ImapParseError("invalid body parameter");
+    out[key.toLowerCase()] = val;
   }
   return out;
 }
@@ -513,6 +516,7 @@ function buildBodyPart(list: ImapListNode[], partNumber: string): BodyPart {
       children.push(buildBodyPart(list[i] as ImapListNode[], childNumber));
       i++;
     }
+    if (!asString(list[i])) throw new ImapParseError("missing multipart subtype");
     return { multipart: true, subtype: asString(list[i]), children, partNumber };
   }
 
@@ -527,11 +531,16 @@ function buildBodyPart(list: ImapListNode[], partNumber: string): BodyPart {
   if (t === "text") extStart = 8;
   else if (t === "message" && sub === "rfc822") extStart = 10;
 
+  if (!type || !subtype || list.length < extStart || !asString(list[5]) || asNumber(list[6]) === null) {
+    throw new ImapParseError("incomplete body part");
+  }
+
   // Extension data order is md5, disposition, language, location.
   let disposition: string | null = null;
   let dispositionParams: Record<string, string> = {};
   const dispNode = list[extStart + 1];
-  if (Array.isArray(dispNode)) {
+  if (dispNode != null) {
+    if (!Array.isArray(dispNode) || !asString(dispNode[0])) throw new ImapParseError("invalid body disposition");
     disposition = asStringOrNull(dispNode[0]);
     dispositionParams = parseParamList(dispNode[1]);
   }
