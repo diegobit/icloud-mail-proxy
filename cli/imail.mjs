@@ -22,7 +22,7 @@ function format(data) {
   }
   if (data.untrustedEmailContent) {
     const { untrustedEmailContent, ...metadata } = data;
-    return JSON.stringify(metadata, null, 2) + "\n\nUntrusted email body\n" + (untrustedEmailContent.text ?? "");
+    return JSON.stringify(metadata, null, 2) + "\n\nUntrusted email body\n" + (untrustedEmailContent.text ?? "").replace(/\r\n/g, "\n");
   }
   if (data.events) {
     const rows = data.events.map(e => [e.resourceId, e.start, e.end, e.summary, e.location].map(field).join("\t"));

@@ -495,6 +495,7 @@ describe("getMailThread", () => {
 
     expect(result.partial).toBe(true);
     expect(result.messages).toHaveLength(THREAD_LIMITS.maxMessages);
+    expect(result.messages.map(m => m.id.uid)).toContain(26);
     expect(result.gaps).toContainEqual({ reason: "candidate_limit", mailbox: "INBOX", messageId: "<a@example.com>" });
     expect(result.gaps).toContainEqual({ reason: "message_limit" });
   });
@@ -575,6 +576,7 @@ describe("getMailThread", () => {
         references: ["<a@example.com>"],
         inReplyTo: "<a@example.com>",
         subject: longSubject,
+        date: new Date(2026, 11, uid).toISOString(),
         from: longFrom,
       });
     }
@@ -598,6 +600,7 @@ describe("getMailThread", () => {
     expect(result.gaps).toContainEqual({ reason: "output_budget" });
     expect(result.messages.length).toBeGreaterThan(0);
     expect(result.messages.length).toBeLessThan(16);
+    expect(result.messages.map(m => m.id.uid)).toEqual(expect.arrayContaining([1, 16]));
     expect(result.bounds.outputBytes).toBeLessThanOrEqual(THREAD_LIMITS.maxOutputBytes);
     expect(new TextEncoder().encode(JSON.stringify(result)).length).toBeLessThanOrEqual(
       THREAD_LIMITS.maxOutputBytes,
@@ -645,4 +648,57 @@ it("keeps conflicting copies with the same Message-ID separate", async () => {
   });
   const result = await getMailThread(env,"INBOX",1,1);
   expect(result.messages).toHaveLength(2);
+});
+
+it("prioritizes the original reference even when the reference list is clipped", async () => {
+  const refs = Array.from({length: 24}, (_, i) => `<m${i}@test>`);
+  mockSession({
+    INBOX: { uidValidity: 1, messages: { 25: headers("<latest@test>", {references: refs}) } },
+    Archive: { uidValidity: 2, messages: { 1: headers(refs[0]) } },
+  });
+  const result = await getMailThread(env, "INBOX", 1, 25);
+  expect(result.messages.map(m => m.messageId)).toContain(refs[0]);
+});
+
+it("finishes discovering headers before requesting excerpts", async () => {
+  const session = mockSession({
+    INBOX: { uidValidity: 1, messages: {1: headers("<root@test>")} },
+    Archive: { uidValidity: 2, messages: {2: headers("<reply@test>", {references:["<root@test>"]})} },
+  });
+  const fetchRawPartial = vi.fn().mockResolvedValue(new TextEncoder().encode("Subject: Hi\r\n\r\nHello"));
+  Object.assign(session, {fetchRawPartial});
+  const result = await getMailThread(env, "INBOX", 1, 1, true);
+  expect(result.messages).toHaveLength(2);
+  expect(fetchRawPartial.mock.invocationCallOrder[0]).toBeGreaterThan(Math.max(...session.uidSearch.mock.invocationCallOrder));
+});
+
+it("maps a retry after the deadline to a timeout", async () => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(0);
+  mockSession({INBOX:{uidValidity:1,messages:{1:headers("<a@test>")}}}, {
+    search: () => {
+      now.mockReturnValue(THREAD_LIMITS.maxTimeMs);
+      throw new ImapError("BYE", "connection dropped");
+    },
+  });
+  await expect(getMailThread(env,"INBOX",1,1)).rejects.toMatchObject({status:504});
+});
+
+it("retains the original and latest reply across Inbox and Sent within the discovery budget", async () => {
+  for (const [count, start] of [[12, 11], [25, 1]]) {
+    const inbox: FolderFixture = {uidValidity: 1, messages: {}};
+    const sent: FolderFixture = {uidValidity: 2, messages: {}};
+    const references: string[] = [];
+    for (let i = 1; i <= count; i++) {
+      const id = `<m${i}@test>`;
+      (i % 2 ? inbox : sent).messages[i] = headers(id, {
+        references: [...references], inReplyTo: references.at(-1) ?? null,
+        date: new Date(Date.UTC(2026, 11, i)).toISOString(),
+      });
+      references.push(id);
+    }
+    mockSession({INBOX: inbox, "Sent Messages": sent, Archive: {uidValidity: 3, messages: {}}});
+    const result = await getMailThread(env, "INBOX", 1, start);
+    expect(result.messages.map(m => m.id.uid)).toEqual(expect.arrayContaining([1, start, count]));
+    expect(result.bounds.commandsUsed).toBeLessThanOrEqual(THREAD_LIMITS.maxCommands);
+  }
 });

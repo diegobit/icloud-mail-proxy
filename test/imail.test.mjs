@@ -130,3 +130,14 @@ it("escapes terminal controls and direction overrides while preserving JSON data
     else expect(run.stdout.trim().split("\n")).toHaveLength(2);
   }
 });
+
+it("normalizes CRLF in displayed bodies while escaping a lone carriage return", async () => {
+  const {spawnSync} = await import("node:child_process");
+  const data = {untrustedEmailContent:{text:"one\r\ntwo\r\nthree\rfour"}};
+  const source = `globalThis.fetch = async () => Response.json(${JSON.stringify(data)});
+    process.argv = ["node","imail","get","INBOX/1/1"];
+    await import("./cli/imail.mjs");`;
+  const run = spawnSync(process.execPath, ["--input-type=module","-e",source], {encoding:"utf8"});
+  expect(run.status,run.stderr).toBe(0);
+  expect(run.stdout).toContain("one\ntwo\nthree\\u000dfour");
+});

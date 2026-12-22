@@ -1054,7 +1054,7 @@ redeploy:
   ```
 
 The MCP surface adds up to six tools; with the twelve mail tools that is 18 in
-a deployment with calendars and writes on, and 18 with contacts enabled too:
+a deployment with calendars and writes on, and 20 with contacts enabled too:
 
 | Tool | Scope | Enabled by |
 | --- | --- | --- |

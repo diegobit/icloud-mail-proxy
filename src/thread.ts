@@ -172,7 +172,9 @@ function parseHeaders(raw: ThreadHeaders): ParsedHeaders {
   return {
     messageId: isMessageId(raw.messageId) ? raw.messageId : null,
     inReplyTo: isMessageId(raw.inReplyTo) ? raw.inReplyTo : null,
-    references: references.slice(-THREAD_LIMITS.maxReferencesPerMessage),
+    references: references.length > THREAD_LIMITS.maxReferencesPerMessage
+      ? [references[0], ...references.slice(1 - THREAD_LIMITS.maxReferencesPerMessage)]
+      : references,
     referencesTruncated: references.length > THREAD_LIMITS.maxReferencesPerMessage,
     subject: sanitizeDerivedHeader(raw?.subject, 300),
     from: sanitizeDerivedHeader(raw?.from, 320),
@@ -325,7 +327,6 @@ export async function getMailThread(
       let nextOrder = 1;
       const previews = new Map<string, string>();
       async function preview(key: string, id: ThreadId) {
-        if (!excerpts) return;
         consumeCommand();
         try {
           const limit = Math.min(16384, Number(env.MAX_MESSAGE_BYTES) || 16384);
@@ -410,6 +411,8 @@ export async function getMailThread(
       const knownTargets = new Set<string>();
       const initialCandidates: string[] = [];
       if (rootParsed.messageId !== null) initialCandidates.push(rootParsed.messageId);
+      // The first reference usually identifies the whole conversation.
+      if (rootParsed.references.length) initialCandidates.push(rootParsed.references[0]);
       if (rootParsed.inReplyTo !== null) initialCandidates.push(rootParsed.inReplyTo);
       for (let i = rootParsed.references.length - 1; i >= 0; i--) {
         initialCandidates.push(rootParsed.references[i]);
@@ -418,7 +421,6 @@ export async function getMailThread(
 
       let rounds = 0;
       try {
-        await preview(rootKey, rootId);
         while (frontier.length > 0) {
           if (rounds >= THREAD_LIMITS.maxExpansionRounds) {
             addGap({ reason: "expansion_limit" });
@@ -457,14 +459,14 @@ export async function getMailThread(
                 break;
               }
 
-              let uids = unique(rawUids);
+              let uids = unique(rawUids).sort((a, b) => b - a);
               if (uids.length > THREAD_LIMITS.maxCandidatesPerSearch) {
                 addGap({
                   reason: "candidate_limit",
                   mailbox: folder.mailbox,
                   messageId: targetId,
                 });
-                uids = uids.slice(-THREAD_LIMITS.maxCandidatesPerSearch);
+                uids = uids.slice(0, THREAD_LIMITS.maxCandidatesPerSearch);
               }
 
               for (const candidateUid of uids) {
@@ -523,7 +525,6 @@ export async function getMailThread(
                 };
                 const { node, added } = addNode(cached.parsed, id);
                 if (added) {
-                  await preview(node.key, id);
                   roundNew.push(node);
                   if (nodes.size >= THREAD_LIMITS.maxMessages) {
                     addGap({ reason: "message_limit" });
@@ -586,6 +587,22 @@ export async function getMailThread(
         return a.order - b.order;
       });
 
+      // Spend only the remaining budget on previews. Recheck UIDVALIDITY
+      // when returning to another folder before fetching any body bytes.
+      if (excerpts && !gaps.some(g => g.reason === "timeout")) {
+        try {
+          for (const folder of folderStates) {
+            const matches = sorted.filter(n => n.ids[0].mailbox === folder.mailbox);
+            if (!matches.length || !(await ensureSelected(folder))) continue;
+            for (const node of matches.reverse()) await preview(node.key, node.ids[0]);
+          }
+        } catch (e) {
+          if (e instanceof BudgetError) addGap({ reason: e.reason });
+          else if (e instanceof ImapError && e.code === "BYE") addGap({ reason: "excerpt_unavailable" });
+          else if (!(e instanceof Halt)) throw e;
+        }
+      }
+
       function summarize(node: Node): ThreadMessageSummary {
         return {
           ...(excerpts ? { untrustedExcerpt: previews.get(node.key) ?? null } : {}),
@@ -617,9 +634,7 @@ export async function getMailThread(
         result.partial = true;
         addGap({ reason: "output_budget" });
         if (result.messages.length > 1) {
-          const last = result.messages.length - 1;
-          result.messages.splice(result.messages[last].id.uid === uid &&
-            result.messages[last].id.mailbox === mailbox ? last - 1 : last, 1);
+          result.messages.splice(sameId(result.messages[0].id, rootId) ? 1 : 0, 1);
         } else if (gaps.length > 1) {
           gaps.splice(0, 1);
         } else {
@@ -629,6 +644,9 @@ export async function getMailThread(
       // Include the width of the count itself in the serialized size.
       while (result.bounds.outputBytes !== size()) result.bounds.outputBytes = size();
       return result;
+    } catch (e) {
+      if (e instanceof BudgetError) throw new ApiError(504, e.reason, "thread lookup exceeded its budget");
+      throw e;
     } finally {
       await session.logout();
     }
