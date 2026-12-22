@@ -80,3 +80,53 @@ it("binds saved tokens to one origin and never retries ambiguous writes", async 
   await expect(execute(command(["send", "--to", "a@b.org", "--body", "hi"]))).rejects.toThrow("unknown");
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
+
+it("reports an old Worker using only authenticated reads", async () => {
+  fetchMock.mockResolvedValueOnce(Response.json({ok:true}))
+    .mockResolvedValueOnce(Response.json({mailboxes:["private"]}))
+    .mockResolvedValueOnce(Response.json({error:{code:"not_found"}},{status:404}));
+  const report = await execute(command(["doctor"]));
+  expect(report).toMatchObject({ok:false,workerVersion:null,hint:expect.stringMatching(/Upgrade/)});
+  expect(JSON.stringify(report)).not.toMatch(/secret|private/);
+  expect(fetchMock.mock.calls.every(([, init]) => init.method === "GET")).toBe(true);
+});
+
+it("preserves a generated retry key when the draft response is lost", async () => {
+  const args = ["draft","--to","a@test.org","--body","Hi"];
+  const first = command(args);
+  fetchMock.mockRejectedValueOnce(new Error("lost"));
+  await expect(execute(first)).rejects.toMatchObject({requestId:first.body.requestId});
+  expect(first.body.requestId).toMatch(/^[a-f0-9-]{36}$/);
+  expect(command([...args,"--request-id",first.body.requestId])).toEqual(first);
+});
+
+it("compiles structured search filters and rejects ambiguity", () => {
+  expect(command(["search","--from","a","--from","b","--not-subject","c","--cc","d","--unflagged","--no-attachment"]).body)
+    .toEqual({mailbox:"INBOX",from:["a","b"],not:{subject:"c"},cc:"d",flagged:false,hasAttachment:false});
+  expect(() => command(["search","--last-days","7","--before","2026-01-01"])).toThrow();
+  expect(() => command(["search","--flagged","--unflagged"])).toThrow();
+  expect(() => command(["search","a","--text","b"])).toThrow();
+});
+
+it("preserves nested thread identities for follow-up reads", async () => {
+  const id = {mailbox:"INBOX",uidValidity:1,uid:2};
+  fetchMock.mockResolvedValueOnce(Response.json({start:id,messages:[{id,ids:[id]}]}));
+  const result = await execute(command(["thread","INBOX/1/2"]));
+  expect(result.messages[0].id).toEqual(id);
+});
+
+it("escapes terminal controls and direction overrides while preserving JSON data", async () => {
+  const {spawnSync} = await import("node:child_process");
+  const subject = "file\u202egpj.exe\nsecond\tfield\u009b";
+  const data = {messages:[{mailbox:"INBOX",uidValidity:1,uid:2,subject,from:[]}],total:1};
+  const source = `globalThis.fetch = async () => Response.json(${JSON.stringify(data)});
+    process.argv = ["node","imail","search",...process.argv.slice(1)];
+    await import("./cli/imail.mjs");`;
+  for (const json of [true,false]) {
+    const run = spawnSync(process.execPath, ["--input-type=module","-e",source,"--",...(json ? ["--json"] : [])], {encoding:"utf8"});
+    expect(run.status,run.stderr).toBe(0);
+    expect(run.stdout).not.toMatch(/[\u202e\u009b]/);
+    if (json) expect(JSON.parse(run.stdout).messages[0].subject).toBe(subject);
+    else expect(run.stdout.trim().split("\n")).toHaveLength(2);
+  }
+});

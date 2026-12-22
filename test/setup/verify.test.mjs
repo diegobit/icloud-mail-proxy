@@ -8,6 +8,7 @@ const MAIL_TOOLS = [
   "list_mailboxes",
   "search_mail",
   "get_mail_message",
+  "get_mail_thread",
   "get_mail_attachment",
   "read_mail",
   "set_mail_flag",
@@ -610,7 +611,7 @@ describe("calendar verification", () => {
 
     expect(result.ok).toBe(true);
     const mcp = result.checks.find((check) => check.name === "MCP initialize and tools/list");
-    expect(mcp.detail).toContain("17 tools");
+    expect(mcp.detail).toContain("18 tools");
     expect(mcp.detail).toContain("create_event");
     expect(mcp.detail).toContain("update_event");
     expect(mcp.detail).toContain("delete_event");

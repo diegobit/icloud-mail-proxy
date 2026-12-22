@@ -47,6 +47,7 @@ const MAIL_TOOLS = [
   "list_mailboxes",
   "search_mail",
   "get_mail_message",
+  "get_mail_thread",
   "get_mail_attachment",
   "read_mail",
   "set_mail_flag",

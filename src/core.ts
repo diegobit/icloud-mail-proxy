@@ -11,7 +11,7 @@ import type { Address as PMAddress, Email as PMEmail } from "postal-mime";
 import { ImapError, ImapSession } from "./imap";
 import { ImapParseError } from "./imap-parse";
 import { htmlToText } from "./html-text";
-import { splitReferences } from "./mime-build";
+import { isMessageId, splitReferences } from "./mime-build";
 import { selectPage } from "./paging";
 import { buildSearchCriteria } from "./search-criteria";
 import {
@@ -55,7 +55,7 @@ const MS_PER_DAY = 86_400_000;
  * including on the retry — propagates, so deterministic errors (ApiError,
  * NO/BAD/PARSE) and TIMEOUT are never retried.
  */
-async function withRetryOnce<T>(fn: () => Promise<T>): Promise<T> {
+export async function withRetryOnce<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (e) {
@@ -86,7 +86,7 @@ export function listMailboxes(env: Env): string[] {
     .filter((s) => s.length > 0);
 }
 
-function assertMailboxAllowed(env: Env, mailbox: string): void {
+export function assertMailboxAllowed(env: Env, mailbox: string): void {
   const allowed = listMailboxes(env);
   if (!allowed.includes(mailbox)) {
     throw new ApiError(
@@ -186,11 +186,15 @@ function hasAttachmentsFromBodyStructure(bodyStructure: string | null): boolean 
   }
 }
 
+export function searchWindowStart(env: Env) {
+  const maxSearchDays = intEnv(env.MAX_SEARCH_DAYS, 90);
+  return { maxSearchDays, minAfter: new Date(todayUtc().getTime() - maxSearchDays * MS_PER_DAY) };
+}
+
 export async function searchMail(env: Env, params: SearchParams): Promise<SearchResult> {
   assertMailboxAllowed(env, params.mailbox);
 
   const maxResults = intEnv(env.MAX_RESULTS, 20);
-  const maxSearchDays = intEnv(env.MAX_SEARCH_DAYS, 90);
 
   let limit = params.limit ?? maxResults;
   if (!Number.isSafeInteger(limit) || limit < 1) {
@@ -207,14 +211,17 @@ export async function searchMail(env: Env, params: SearchParams): Promise<Search
 
   // Date window. The default lower bound (today - MAX_SEARCH_DAYS) always
   // applies; an explicit `after` can only narrow it, never widen it.
-  const today = todayUtc();
-  const minAfter = new Date(today.getTime() - maxSearchDays * MS_PER_DAY);
+  const {minAfter} = searchWindowStart(env);
   const requestedAfter = params.after ? parseYmd(params.after) : null;
   const effectiveAfter =
     requestedAfter && requestedAfter.getTime() > minAfter.getTime()
       ? requestedAfter
       : minAfter;
   const beforeDate = params.before ? parseYmd(params.before) : null;
+
+  if (beforeDate && beforeDate <= effectiveAfter) {
+    throw new ApiError(400, "empty_search_window", "before must be later than the effective after date " + effectiveAfter.toISOString().slice(0, 10));
+  }
 
   // Every criterion comes from the one builder over the closed shape: the
   // caller never supplies SEARCH text (src/search-criteria.ts).
@@ -279,6 +286,11 @@ export async function searchMail(env: Env, params: SearchParams): Promise<Search
       return {
         mailbox: params.mailbox,
         uidValidity: examined.uidValidity,
+        window: {
+          after: effectiveAfter.toISOString().slice(0, 10),
+          before: params.before ?? null,
+          clipped: requestedAfter !== null && requestedAfter < minAfter,
+        },
         total,
         messages,
         nextBeforeUid,
@@ -294,7 +306,11 @@ export async function getMessage(
   mailbox: string,
   uidValidity: number,
   uid: number,
+  maxChars?: number,
 ): Promise<MessageDetail> {
+  if (maxChars !== undefined && (!Number.isSafeInteger(maxChars) || maxChars < 1)) {
+    throw new ApiError(400, "invalid_max_chars", "maxChars must be a positive integer");
+  }
   assertMailboxAllowed(env, mailbox);
   if (!Number.isSafeInteger(uidValidity) || uidValidity <= 0) {
     throw new ApiError(400, "invalid_uidvalidity", "uidValidity must be a positive integer");
@@ -351,6 +367,7 @@ export async function getMessage(
           cc: [],
           subject: null,
           messageId: null,
+          replyTo: [], suggestedReplyTo: [], inReplyTo: null, references: [], textShortened: false,
           untrustedEmailContent: { text: null, textSource: null },
           attachments: [],
           truncated: true,
@@ -381,14 +398,32 @@ export async function getMessage(
         textSource = "html";
       }
 
+      let textShortened = false;
+      if (text && maxChars !== undefined && text.length > maxChars) {
+        let remaining = maxChars;
+        let end = 0;
+        for (const char of text) {
+          if (remaining-- === 0) break;
+          end += char.length;
+        }
+        textShortened = end < text.length;
+        text = text.slice(0, end);
+      }
+      const replyTo = mapAddresses(parsed.replyTo);
+      const from = mapAddresses(parsed.from);
       return {
         id: { mailbox, uidValidity, uid },
+        replyTo,
+        suggestedReplyTo: replyTo.length ? replyTo : from,
+        inReplyTo: splitReferences(parsed.inReplyTo)[0] ?? null,
+        references: splitReferences(parsed.references).slice(-20),
+        textShortened,
         date: parsed.date ?? null,
-        from: mapAddresses(parsed.from),
+        from,
         to: mapAddresses(parsed.to),
         cc: mapAddresses(parsed.cc),
         subject: parsed.subject ?? null,
-        messageId: parsed.messageId ?? null,
+        messageId: isMessageId(parsed.messageId) ? parsed.messageId : null,
         untrustedEmailContent: { text, textSource },
         attachments,
         truncated,

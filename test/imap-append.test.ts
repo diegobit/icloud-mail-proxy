@@ -70,7 +70,7 @@ describe("ImapSession.append", () => {
       connectSocket: () => socket,
       timeoutMs: 500,
     });
-    await session.append("Drafts", ["\\Draft"], RAW);
+    await expect(session.append("Drafts", ["\\Draft"], RAW)).resolves.toEqual({ uidValidity: 100, uid: 42 });
     await script;
     expect(scriptError).toBeNull();
     expect(server.received).toContain(`APPEND "Drafts" (\\Draft) {${RAW.byteLength}}`);
@@ -181,4 +181,18 @@ describe("ImapSession.append", () => {
     expect(failure).toBeInstanceOf(ImapError);
     await script;
   });
+});
+
+it("reports an unknown outcome on disconnect after the upload", async () => {
+  const { socket, server } = fakeSocket();
+  const script = (async () => {
+    await handshake(server, "IMAP4rev1");
+    await server.line();
+    await server.send("+ ready\r\n");
+    await server.bytes(RAW.length);
+    await server.line();
+    await server.send("* BYE closing\r\n");
+  })();
+  const session = await ImapSession.open("owner@example.com", "app-pass", { connectSocket: () => socket, timeoutMs: 500 });
+  await Promise.all([script, expect(session.append("Drafts", ["\\Draft"], RAW)).rejects.toMatchObject({code: "UNKNOWN"})]);
 });

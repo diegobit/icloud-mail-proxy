@@ -47,7 +47,40 @@ function credentials() {
   return { url: target, token: token || saved.token };
 }
 
-export async function execute({ path, method = "GET", headers, query, body, output }) {
+export async function execute(request) {
+  const requestId = request.path === "/v1/drafts" && request.body?.requestId;
+  try {
+    if (request.path === "/v1/capabilities") return await doctor();
+    const result = await call(request);
+    return requestId ? { ...result, requestId } : result;
+  } catch (error) {
+    if (requestId) error.requestId = requestId;
+    throw error;
+  }
+}
+
+async function doctor() {
+  const expected = ["search","get","flag","thread","send","draft","archive","reply","forward"];
+  const health = await call({path: "/healthz"});
+  const folders = await call({path: "/v1/mailboxes"});
+  let capabilities;
+  try {
+    capabilities = await call({path: "/v1/capabilities"});
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    return {ok:false, cliVersion:1, workerVersion:null, imap:health.ok,
+      folderCount:folders.mailboxes?.length, operations:null,
+      hint:"Worker capabilities unknown. Upgrade the Worker before using new operations."};
+  }
+  const operations = capabilities?.operations ?? [];
+  const missing = expected.filter(op => !operations.includes(op));
+  const ok = health.ok === true && folders.mailboxes?.length > 0 && !missing.length;
+  return {ok, cliVersion: 1, workerVersion: capabilities?.version ?? null,
+    imap: health.ok, folderCount: folders.mailboxes?.length, operations, missing,
+    ...(missing.length && {hint: "Upgrade the Worker before using missing operations."})};
+}
+
+async function call({ path, method = "GET", headers, query, body, output }) {
   const config = credentials();
   const url = new URL(config.url + path);
   if (query) url.search = new URLSearchParams(query).toString();
@@ -76,7 +109,7 @@ export async function execute({ path, method = "GET", headers, query, body, outp
     writeFileSync(output, result, { flag: "wx", mode: 0o600 });
     return { output, bytes: result.length };
   }
-  if (result.messages) {
+  if (result.messages && !result.start) {
     for (const message of result.messages) message.id = messageId(message);
   }
   return result;

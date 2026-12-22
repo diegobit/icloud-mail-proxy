@@ -17,8 +17,16 @@ import {
   utf8Length,
   type Mailbox,
 } from "./mime-build";
+import type { AppendUid } from "./imap-append";
 import { readSendConfig } from "./send-policy";
-import { bytesToBase64, type LedgerErrorCode } from "./send-ledger-core";
+import {
+  DRAFT_REQUEST_CONFLICT_MESSAGE,
+  DRAFT_STATUS_UNKNOWN_MESSAGE,
+  bytesToBase64,
+  isValidDraftRequestId,
+  sha256Hex,
+  type LedgerErrorCode,
+} from "./send-ledger-core";
 import type { DirectSendReport, SaveDraftReport, SendLedger } from "./send-ledger";
 import type { Env } from "./types";
 
@@ -36,6 +44,11 @@ export interface ComposeRequest {
 
 export interface SendMailRequest extends ComposeRequest {
   allowDuplicate?: boolean;
+}
+
+/** Draft compose request with an optional idempotency key. */
+export interface DraftRequest extends ComposeRequest {
+  requestId?: string;
 }
 
 export function ledgerStub(env: Env): DurableObjectStub<SendLedger> {
@@ -81,14 +94,6 @@ function parseRecipientList(list: unknown, field: string): Mailbox[] {
   });
 }
 
-function sha256Hex(bytes: Uint8Array): Promise<string> {
-  return crypto.subtle.digest("SHA-256", bytes).then((digest) => {
-    let hex = "";
-    for (const byte of new Uint8Array(digest)) hex += byte.toString(16).padStart(2, "0");
-    return hex;
-  });
-}
-
 interface ComposedMessage {
   raw: Uint8Array;
   recipients: string[];
@@ -106,7 +111,7 @@ interface ComposedMessage {
 export async function composeMessage(
   env: Env,
   input: ComposeRequest,
-  options: { includeBcc?: boolean } = {},
+  options: { includeBcc?: boolean; messageId?: string } = {},
 ): Promise<ComposedMessage> {
   try {
     const config = readSendConfig(env);
@@ -171,7 +176,7 @@ export async function composeMessage(
 
     const from: Mailbox = { name: config.config.fromName, address: config.config.from };
     const domain = from.address.slice(from.address.lastIndexOf("@") + 1);
-    const messageId = `<${crypto.randomUUID()}@${domain}>`;
+    const messageId = options.messageId ?? `<${crypto.randomUUID()}@${domain}>`;
     const built = buildMessage({
       from,
       to,
@@ -260,20 +265,51 @@ export interface SaveDraftResult {
   saved: true;
   mailbox: string;
   messageId: string;
+  /** Present when the IMAP server returned [APPENDUID uidvalidity uid]. */
+  appendUid?: AppendUid;
 }
 
 /** Compose and put the message into iCloud's real Drafts mailbox. */
-export async function saveDraftFromTool(env: Env, principal: string, input: ComposeRequest): Promise<SaveDraftResult> {
-  // A draft has no SMTP envelope, so Bcc recipients are kept in the message
-  // itself; sending it later from a mail client uses that header.
-  const composed = await composeMessage(env, input, { includeBcc: true });
-  const report: SaveDraftReport = await ledgerStub(env).saveDraft({
-    rawB64: bytesToBase64(composed.raw),
-    recipientCount: composed.recipients.length,
-    principal,
-  });
-  if (report.status !== "saved") {
-    throw new ApiError(502, report.code ?? "imap_error", report.message ?? "the draft could not be saved");
+export async function saveDraftFromTool(env: Env, principal: string, input: DraftRequest): Promise<SaveDraftResult> {
+  if (input.requestId !== undefined && !isValidDraftRequestId(input.requestId)) {
+    throw new ApiError(400, "invalid_request_id", "requestId must be 1-200 printable characters");
   }
-  return { saved: true, mailbox: DRAFTS_MAILBOX, messageId: composed.messageId };
+  // Bind the original request, before any IMAP fetch. A retry may arrive
+  // after its parent moved, or after a forward's quoted content changed.
+  const config = readSendConfig(env);
+  if (!config.ok) throw new ApiError(500, "send_not_configured", config.error);
+  const domain = config.config.from.split("@").at(-1);
+  const messageId = `<${crypto.randomUUID()}@${domain}>`;
+  const { requestId, ...draft } = input;
+  const identity = (id?: ComposeRequest["inReplyTo"]) => id && [id.mailbox, id.uidValidity, id.uid];
+  const digest = await sha256Hex(new TextEncoder().encode(JSON.stringify([
+    draft.to, draft.cc ?? [], draft.bcc ?? [], draft.subject ?? "", draft.text,
+    identity(draft.inReplyTo), identity(draft.forwardOf),
+  ])));
+  const report: SaveDraftReport = await ledgerStub(env).saveDraft({
+    draft, principal, requestId, digest, messageId,
+  });
+  switch (report.status) {
+    case "saved": {
+      const appendUid = report.appendUid;
+      return {
+        saved: true,
+        mailbox: DRAFTS_MAILBOX,
+        messageId: report.messageId ?? messageId,
+        ...(appendUid ? { appendUid } : {}),
+      };
+    }
+    case "unknown":
+      throw new ApiError(504, "draft_status_unknown", report.message ?? DRAFT_STATUS_UNKNOWN_MESSAGE);
+    case "conflict":
+      throw new ApiError(409, "request_id_conflict", report.message ?? DRAFT_REQUEST_CONFLICT_MESSAGE);
+    case "failed":
+      if (report.code === "draft_ledger_full") {
+        throw new ApiError(503, "draft_ledger_full", report.message ?? "the draft retry ledger is full");
+      }
+      throw new ApiError(report.httpStatus ?? 502, report.code ?? "imap_error", report.message ?? "the draft could not be saved");
+    default:
+      // Tolerate an older ledger stub that returns {ok:false, code, message}.
+      throw new ApiError(report.httpStatus ?? 502, report.code ?? "imap_error", report.message ?? "the draft could not be saved");
+  }
 }

@@ -1,7 +1,9 @@
 # UTF-8 search terms
 
-**Status (2026-10-28): probe answered, implementation not started; the
-decision is Diego's.** A read-only probe against `imap.mail.me.com` accepted
+**Implemented 2026-12-22** on the [MailCTL parity branch](mailctl-parity.md).
+The original probe and design notes below describe the pre-implementation state.
+
+**Probe (2026-10-28).** A read-only probe against `imap.mail.me.com` accepted
 `SEARCH CHARSET UTF-8` and synchronizing UTF-8 literals, responding with
 `+ go ahead`, and matched non-ASCII terms (`TEXT "perché"` matched 159
 messages) while rejecting an unknown charset. The server advertises neither

@@ -18,9 +18,11 @@ import {
   markMessageRead,
   mutateMessage,
   searchMail,
+  setMailFlag,
   type MutationAction,
 } from "./core";
-import { composeFields } from "./compose-schema";
+import { getMailThread } from "./thread";
+import { composeFields, draftComposeFields } from "./compose-schema";
 import { saveDraftFromTool, sendMailFromTool } from "./send";
 import { ImapError } from "./imap";
 import type { Env, SearchParams } from "./types";
@@ -64,8 +66,8 @@ const recurrenceBodySchema = z
     until: z.string().min(1).optional(),
   })
   .strict();
-const draftSchema = z.strictObject(composeFields);
-const sendSchema = draftSchema.extend({ allowDuplicate: z.boolean().optional() });
+const draftSchema = z.strictObject(draftComposeFields);
+const sendSchema = z.strictObject(composeFields).extend({ allowDuplicate: z.boolean().optional() });
 
 const createEventBodySchema = z
   .object({
@@ -180,7 +182,8 @@ async function handleSearch(request: Request, env: Env): Promise<Response> {
   return json(result);
 }
 
-async function handleGetMessage(
+async function handleMessage(
+  request: Request,
   segments: string[],
   env: Env,
 ): Promise<Response> {
@@ -195,8 +198,19 @@ async function handleGetMessage(
   if (!/^\d+$/.test(uidValidityStr) || !/^\d+$/.test(uidStr)) {
     return errorBody("invalid_request", "uidValidity and uid must be integers", 400);
   }
-  const detail = await getMessage(env, mailbox, Number(uidValidityStr), Number(uidStr));
-  return json(detail);
+  const id = [mailbox, Number(uidValidityStr), Number(uidStr)] as const;
+  if (segments[3] === "thread") {
+    const excerpts = z.enum(["true", "false"]).nullable().parse(new URL(request.url).searchParams.get("excerpts"));
+    return json(await getMailThread(env, ...id, excerpts === "true"));
+  }
+  if (segments[3] === "flag") {
+    const { flag, value } = z.strictObject({
+      flag: z.enum(["seen", "flagged"]), value: z.boolean(),
+    }).parse(await readJsonBody(request));
+    return json(await setMailFlag(env, ...id, flag, value, { principal: "bearer" }));
+  }
+  const maxChars = new URL(request.url).searchParams.get("maxChars");
+  return json(await getMessage(env, ...id, maxChars === null ? undefined : Number(maxChars)));
 }
 
 /**
@@ -544,6 +558,13 @@ export async function handleRest(request: Request, env: Env): Promise<Response> 
       }
     }
 
+    if (request.method === "GET" && url.pathname === "/v1/capabilities") {
+      return json({ version: 1, operations: [
+        "search", "get", "flag", "thread", "send", "draft", "archive", "reply", "forward",
+        "folders", "attachment", "restore", "trash", "mark-read",
+      ] });
+    }
+
     // GET /v1/mailboxes
     if (
       request.method === "GET" &&
@@ -683,12 +704,12 @@ export async function handleRest(request: Request, env: Env): Promise<Response> 
 
     // GET /v1/messages/:mailbox/:uidValidity/:uid
     if (
-      request.method === "GET" &&
-      segments.length === 5 &&
+      ((request.method === "GET" && (segments.length === 5 || (segments.length === 6 && segments[5] === "thread"))) ||
+       (request.method === "POST" && segments.length === 6 && segments[5] === "flag")) &&
       segments[0] === "v1" &&
       segments[1] === "messages"
     ) {
-      return await handleGetMessage(segments.slice(2), env);
+      return await handleMessage(request, segments.slice(2), env);
     }
 
     return errorBody("not_found", "no such route", 404);

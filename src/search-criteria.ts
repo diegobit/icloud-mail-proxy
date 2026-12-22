@@ -4,12 +4,12 @@
 // Callers describe a search with a closed shape — fixed fields, at most
 // MAX_ALTERNATIVES strings per field, one level of `not` — and this module
 // turns it into protocol tokens. Keys and keywords (FROM, OR, NOT, UNSEEN, ...)
-// come from constants here; a caller's text only ever becomes a quoted string
-// (printable ASCII). There is no way to
+// come from constants here; a caller's text only becomes a quoted ASCII string
+// or a length-delimited UTF-8 literal. There is no way to
 // pass a raw SEARCH string or a free boolean tree, so a value cannot inject a
 // keyword, a parenthesis or a CRLF.
 //
-// Search terms remain printable ASCII until the UTF-8 probe gate is met.
+export type Criteria = string | (string | { literal: string })[];
 
 import { ApiError } from "./core";
 import { quoteImapString, toImapDate } from "./imap-parse";
@@ -34,7 +34,7 @@ export interface SearchFilters {
 const POSITIVE_KEYS = { from: "FROM", to: "TO", cc: "CC", subject: "SUBJECT", text: "TEXT" } as const;
 const NEGATIVE_KEYS = { from: "FROM", subject: "SUBJECT", text: "TEXT" } as const;
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
-const CONTROL = /[\u0000-\u001f\u007f]/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 // A lone surrogate half has no UTF-8 encoding.
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
@@ -63,7 +63,6 @@ function termsOf(field: string, value: unknown): string[] {
 }
 
 function checkTerm(field: string, value: string): string {
-  if (!PRINTABLE_ASCII.test(value)) throw invalid(`${field} must contain printable ASCII only`);
   if (CONTROL.test(value)) throw invalid(`${field} must not contain control characters`);
   const chars = [...value].length;
   if (chars > MAX_TERM_CHARS) {
@@ -76,8 +75,8 @@ function checkTerm(field: string, value: string): string {
 export function buildSearchCriteria(
   window: { since: Date; before: Date | null },
   filters: SearchFilters,
-): string {
-  const parts: string[] = [`SINCE ${toImapDate(window.since)}`];
+): Criteria {
+  const parts: (string | { literal: string })[] = [`SINCE ${toImapDate(window.since)}`];
   if (window.before) parts.push(`BEFORE ${toImapDate(window.before)}`);
   // Flag keywords are fixed tokens, never built from caller text.
   if (filters.unseen === true) parts.push("UNSEEN");
@@ -85,7 +84,7 @@ export function buildSearchCriteria(
   else if (filters.flagged === false) parts.push("UNFLAGGED");
 
   let count = 0;
-  const term = (value: string): string => quoteImapString(value);
+  const term = (value: string) => PRINTABLE_ASCII.test(value) ? quoteImapString(value) : { literal: value };
 
   for (const [field, key] of Object.entries(POSITIVE_KEYS)) {
     const values = termsOf(field, filters[field as keyof typeof POSITIVE_KEYS]);
@@ -115,6 +114,6 @@ export function buildSearchCriteria(
   if (count > MAX_SEARCH_TERMS) {
     throw invalid(`the search has ${count} terms; the limit is ${MAX_SEARCH_TERMS}`);
   }
-  return parts.join(" ");
+  return parts.every(part => typeof part === "string") ? parts.join(" ") : parts;
 }
 

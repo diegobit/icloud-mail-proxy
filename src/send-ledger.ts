@@ -12,10 +12,19 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { ImapError, ImapSession } from "./imap";
+import type { AppendUid } from "./imap-append";
+import { composeMessage, type ComposeRequest } from "./send";
+import { ApiError } from "./core";
 import {
   base64ToBytes,
+  DraftLedgerCore,
+  DraftSaveService,
   SendLedgerCore,
   type AuditEntry,
+  type DraftAppendOutcome,
+  type DraftClaimRow,
+  type DraftLedgerStore,
+  type DraftSaveReport,
   type LedgerStore,
 } from "./send-ledger-core";
 import { readSendConfig } from "./send-policy";
@@ -47,16 +56,18 @@ export interface DirectSendReport {
 }
 
 export interface SaveDraftInput {
-  rawB64: string;
-  recipientCount: number;
+  draft: ComposeRequest;
   principal: string | null;
+  /** Optional caller key for safe retries; never stored or logged raw. */
+  requestId?: string;
+  /** SHA-256 digest of the stable draft inputs (recipients, Bcc, text, parent). */
+  digest: string;
+  /** Message-ID of the serialized draft, recorded as part of the outcome. */
+  messageId: string;
 }
 
-export interface SaveDraftReport {
-  status: "saved" | "failed";
-  code?: string;
-  message?: string;
-}
+export type SaveDraftReport = DraftSaveReport;
+export type { AppendUid };
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS usage (
@@ -81,6 +92,17 @@ const SCHEMA = [
      inflight INTEGER NOT NULL DEFAULT 0,
      claimed_at INTEGER NOT NULL DEFAULT 0
    )`,
+  // Additive draft idempotency ledger (plans/mailctl-parity.md, section 3).
+  `CREATE TABLE IF NOT EXISTS draft_claims (
+     claim_key TEXT PRIMARY KEY,
+     digest TEXT NOT NULL,
+     state TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     message_id TEXT,
+     append_uid_validity INTEGER,
+     append_uid INTEGER
+   )`,
+  `CREATE INDEX IF NOT EXISTS draft_claims_created ON draft_claims(created_at)`,
   // The revision removed server-side drafts; drop what the old schema left.
   `DROP TABLE IF EXISTS drafts`,
   `DROP TABLE IF EXISTS recent_sends`,
@@ -89,7 +111,7 @@ const SCHEMA = [
 type SqlRow = Record<string, SqlStorageValue>;
 
 /** LedgerStore over the DO's SQLite storage; every call is synchronous. */
-class SqliteLedgerStore implements LedgerStore {
+class SqliteLedgerStore implements LedgerStore, DraftLedgerStore {
   constructor(private readonly sql: SqlStorage) {}
 
   private rows(query: string, ...bindings: SqlStorageValue[]): SqlRow[] {
@@ -171,18 +193,84 @@ class SqliteLedgerStore implements LedgerStore {
     );
     this.sql.exec("DELETE FROM send_claims WHERE ts < ? AND inflight = 0", before);
   }
+
+  getDraftClaim(key: string): DraftClaimRow | null {
+    const row = this.rows(
+      "SELECT claim_key, digest, state, created_at, message_id, append_uid_validity, append_uid FROM draft_claims WHERE claim_key = ?",
+      key,
+    )[0];
+    if (!row) return null;
+    const state = String(row.state);
+    if (state !== "in_flight" && state !== "saved" && state !== "unknown") return null;
+    const uidValidity = row.append_uid_validity === null || row.append_uid_validity === undefined ? null : Number(row.append_uid_validity);
+    const uid = row.append_uid === null || row.append_uid === undefined ? null : Number(row.append_uid);
+    return {
+      key: String(row.claim_key),
+      digest: String(row.digest),
+      state,
+      createdAt: Number(row.created_at),
+      messageId: row.message_id === null || row.message_id === undefined ? null : String(row.message_id),
+      appendUid:
+        uidValidity !== null && uid !== null && uidValidity > 0 && uid > 0
+          ? { uidValidity, uid }
+          : null,
+    };
+  }
+
+  insertDraftClaim(claim: DraftClaimRow): void {
+    this.sql.exec(
+      `INSERT INTO draft_claims (claim_key, digest, state, created_at, message_id, append_uid_validity, append_uid)
+       VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
+      claim.key,
+      claim.digest,
+      claim.state,
+      claim.createdAt,
+      claim.messageId,
+    );
+  }
+
+  markDraftClaimSaved(key: string, appendUid: AppendUid | null): void {
+    this.sql.exec(
+      "UPDATE draft_claims SET state = 'saved', append_uid_validity = ?, append_uid = ? WHERE claim_key = ?",
+      appendUid?.uidValidity ?? null,
+      appendUid?.uid ?? null,
+      key,
+    );
+  }
+
+  markDraftClaimUnknown(key: string): void {
+    this.sql.exec("UPDATE draft_claims SET state = 'unknown' WHERE claim_key = ?", key);
+  }
+
+  deleteDraftClaim(key: string): void {
+    this.sql.exec("DELETE FROM draft_claims WHERE claim_key = ?", key);
+  }
+
+  countDraftClaims(): number {
+    const row = this.rows("SELECT COUNT(*) AS n FROM draft_claims")[0];
+    return row ? Number(row.n) : 0;
+  }
+
+  pruneDraftClaims(before: number): void {
+    this.sql.exec("DELETE FROM draft_claims WHERE created_at < ?", before);
+  }
 }
 
 export class SendLedger extends DurableObject<Env> {
   private readonly core: SendLedgerCore;
+  private readonly draftLedger: DraftLedgerCore;
+  private readonly drafts: DraftSaveService;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     for (const statement of SCHEMA) ctx.storage.sql.exec(statement);
-    this.core = new SendLedgerCore(new SqliteLedgerStore(ctx.storage.sql), (entry) => {
+    const store = new SqliteLedgerStore(ctx.storage.sql);
+    this.core = new SendLedgerCore(store, (entry) => {
       // Metadata only: never the subject, the body or address local parts.
       console.log("send_event", JSON.stringify(entry));
     });
+    this.draftLedger = new DraftLedgerCore(store);
+    this.drafts = new DraftSaveService(this.draftLedger, () => Date.now());
     // A fresh instance has no alarm of its own: schedule the daily
     // maintenance sweep (audit prune and stale-claim cleanup) without
     // disturbing one that already exists.
@@ -294,40 +382,80 @@ export class SendLedger extends DurableObject<Env> {
 
   /** Compose-and-append: the message lands in iCloud's real Drafts folder. */
   async saveDraft(input: SaveDraftInput): Promise<SaveDraftReport> {
-    const raw = base64ToBytes(input.rawB64);
-    try {
-      await this.appendToMailbox(DRAFTS_MAILBOX, ["\\Draft"], raw);
-      this.core.audit({
-        event: "draft_saved",
+    const started = Date.now();
+    let bytes = 0;
+    const report = await this.drafts.save(
+      {
+        account: this.env.ICLOUD_USER,
         principal: input.principal,
-        rcptCount: input.recipientCount,
-        rcptDomains: null,
-        bytes: raw.byteLength,
-        smtpCode: null,
-        durationMs: null,
-      });
-      return { status: "saved" };
-    } catch (error) {
-      const code = error instanceof ImapError ? `imap_${error.code.toLowerCase()}` : "imap_error";
-      this.core.audit({
-        event: "draft_save_failed",
-        principal: input.principal,
-        rcptCount: input.recipientCount,
-        rcptDomains: null,
-        bytes: raw.byteLength,
-        smtpCode: code,
-        durationMs: null,
-      });
-      return { status: "failed", code, message: error instanceof Error ? error.message : "append failed" };
-    }
+        requestId: input.requestId,
+        digest: input.digest,
+        messageId: input.messageId,
+      },
+      async () => {
+        let composed;
+        try {
+          composed = await composeMessage(this.env, input.draft, {includeBcc: true, messageId: input.messageId});
+        } catch (error) {
+          // No APPEND has started, so release the claim on compose failure.
+          if (error instanceof ApiError) {
+            return {status: "failed", code: error.code, message: error.message, httpStatus: error.status};
+          }
+          return {status: "failed", code: "compose_failed", message: "could not compose draft"};
+        }
+        bytes = composed.raw.byteLength;
+        return this.appendDraft(composed.raw);
+      },
+    );
+    this.auditDraft(input, bytes, report, started);
+    return report;
   }
 
   async alarm(): Promise<void> {
-    this.core.sweep(Date.now());
+    const now = Date.now();
+    this.core.sweep(now);
+    this.draftLedger.sweep(now);
     // Daily maintenance keeps the audit prune running on an idle deployment.
-    this.ctx.storage.setAlarm(Date.now() + 86_400_000);
+    this.ctx.storage.setAlarm(now + 86_400_000);
   }
 
+  /** One APPEND attempt; classifies definite refusal vs uncertain acceptance. */
+  private async appendDraft(raw: Uint8Array): Promise<DraftAppendOutcome> {
+    let session: ImapSession;
+    try {
+      session = await ImapSession.open(this.env.ICLOUD_USER, this.env.ICLOUD_APP_PASSWORD);
+    } catch (error) {
+      // No APPEND was attempted, so the draft definitely was not saved.
+      return {
+        status: "failed",
+        code: error instanceof ImapError ? `imap_${error.code.toLowerCase()}` : "imap_error",
+        message: error instanceof Error ? error.message : "could not connect to IMAP",
+      };
+    }
+    try {
+      const appendUid = await session.append(DRAFTS_MAILBOX, ["\\Draft"], raw);
+      return appendUid ? { status: "saved", appendUid } : { status: "saved" };
+    } catch (error) {
+      const code = error instanceof ImapError ? `imap_${error.code.toLowerCase()}` : "imap_error";
+      if (!(error instanceof ImapError && error.code === "UNKNOWN")) {
+        return {
+          status: "failed",
+          code,
+          message: error instanceof Error ? error.message : "append failed",
+        };
+      }
+      return {
+        status: "unknown",
+        code: "draft_status_unknown",
+        message:
+          "the connection dropped after the draft may have been uploaded; it may already be in Drafts — check Drafts before trying again",
+      };
+    } finally {
+      await session.logout();
+    }
+  }
+
+  /** Append a sent copy or similar raw message to a mailbox. */
   private async appendToMailbox(mailbox: string, flags: string[], raw: Uint8Array): Promise<void> {
     const session = await ImapSession.open(this.env.ICLOUD_USER, this.env.ICLOUD_APP_PASSWORD);
     try {
@@ -335,6 +463,27 @@ export class SendLedger extends DurableObject<Env> {
     } finally {
       await session.logout();
     }
+  }
+
+  private auditDraft(input: SaveDraftInput, bytes: number, report: SaveDraftReport, started: number): void {
+    const event =
+      report.status === "saved"
+        ? "draft_saved"
+        : report.status === "unknown"
+          ? "draft_unknown"
+          : report.status === "conflict"
+            ? "draft_conflict"
+            : "draft_save_failed";
+    // Metadata only: no body, no raw requestId, no digest.
+    this.core.audit({
+      event,
+      principal: input.principal,
+      rcptCount: input.draft.to.length + (input.draft.cc?.length ?? 0) + (input.draft.bcc?.length ?? 0),
+      rcptDomains: null,
+      bytes,
+      smtpCode: report.code ?? null,
+      durationMs: Date.now() - started,
+    });
   }
 }
 

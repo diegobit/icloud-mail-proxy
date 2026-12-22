@@ -5,7 +5,10 @@
 // commands framed in imap-mutations.ts and LOGOUT. Sockets are created per call
 // to open() and never held at module scope.
 
-import { buildAppend } from "./imap-append";
+import PostalMime from "postal-mime";
+import { isMessageId, splitReferences } from "./mime-build";
+import type { Criteria } from "./search-criteria";
+import { buildAppend, parseAppendUid, type AppendUid } from "./imap-append";
 import {
   buildCopy,
   buildMove,
@@ -259,14 +262,63 @@ export class ImapSession {
    * UID SEARCH <criteria>. The criteria string is assembled by the caller from
    * validated parts; we still reject any CR/LF as a defence-in-depth guard.
    */
-  async uidSearch(criteria: string): Promise<number[]> {
+  async uidSearch(criteria: Criteria): Promise<number[]> {
     try {
+      if (typeof criteria !== "string") {
+        // Send one synchronizing literal at a time. No user text is parsed
+        // back into command tokens, even if it resembles a literal marker.
+        const tag = this.nextTag();
+        let line = tag + " UID SEARCH CHARSET UTF-8";
+        for (const part of criteria) {
+          if (typeof part === "string") {
+            assertNoCrlf(part);
+            line += " " + part;
+            continue;
+          }
+          const bytes = encoder.encode(part.literal);
+          await this.write(line + " {" + bytes.byteLength + "}\r\n");
+          for (;;) {
+            const token = await this.nextToken();
+            if (token.kind !== "line") continue;
+            if (token.text.startsWith("+")) break;
+            if (token.text.startsWith("* BYE")) throw new ImapError("BYE", "search interrupted");
+            if (token.text.startsWith(tag + " ")) {
+              this.checkTagged(token.text, "UID SEARCH");
+              throw new ImapError("PARSE", "expected SEARCH continuation");
+            }
+          }
+          await this.writeBytes(bytes);
+          line = "";
+        }
+        await this.write(line + "\r\n");
+        return parseSearchResponse(textLines(await this.collect(tag, "UID SEARCH")));
+      }
       assertNoCrlf(criteria);
       const untagged = await this.command(`UID SEARCH ${criteria}`, "UID SEARCH");
       return parseSearchResponse(textLines(untagged));
     } catch (e) {
       throw toImapError(e);
     }
+  }
+
+  async fetchThreadHeaders(uid: number) {
+    assertUid(uid);
+    const tokens = await this.command(
+      `UID FETCH ${uid} (UID BODY.PEEK[HEADER.FIELDS (DATE FROM SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES)]<0.65536>)`,
+      "UID FETCH",
+    );
+    const section = parseFetchSections(tokens).find(item => item.uid === uid)?.sections[0];
+    if (!section) throw new ImapError("NO", "message headers unavailable");
+    if (section.bytes.length >= 65536) throw new ImapError("LIMIT", "thread headers too large");
+    const mail = await new PostalMime().parse(section.bytes);
+    return {
+      messageId: isMessageId(mail.messageId) ? mail.messageId : null,
+      references: splitReferences(mail.references),
+      inReplyTo: splitReferences(mail.inReplyTo).at(0) ?? null,
+      subject: (mail.subject ?? "").slice(0, 512),
+      from: (mail.from?.address ?? mail.from?.name ?? "").slice(0, 320),
+      date: mail.date ?? null,
+    };
   }
 
   /** UID FETCH of envelope metadata + peeked header fields. */
@@ -480,7 +532,7 @@ export class ImapSession {
    * and with `{n+}` it must not (RFC 2088) — getting this backwards either
    * writes the message before the server accepts it or deadlocks.
    */
-  async append(mailbox: string, flags: string[], raw: Uint8Array): Promise<void> {
+  async append(mailbox: string, flags: string[], raw: Uint8Array): Promise<AppendUid | undefined> {
     let nonSynchronizing = false;
     try {
       nonSynchronizing = (await this.capability()).has("LITERAL+");
@@ -514,18 +566,24 @@ export class ImapSession {
         }
       }
     }
-    await this.writeBytes(raw);
-    await this.write("\r\n");
-    for (;;) {
-      const tok = await this.nextToken();
-      if (tok.kind === "line" && tok.text.startsWith(`${tag} `)) {
-        this.checkTagged(tok.text, "APPEND");
-        return;
+    // Once upload starts only a tagged rejection proves a draft was not saved.
+    // Close an interrupted literal stream before logout can write into it.
+    try {
+      await this.writeBytes(raw);
+      await this.write("\r\n");
+      for (;;) {
+        const tok = await this.nextToken();
+        if (tok.kind !== "line") continue;
+        if (tok.text.startsWith(tag + " ")) {
+          this.checkTagged(tok.text, "APPEND");
+          return parseAppendUid(tok.text) ?? undefined;
+        }
+        if (tok.text.startsWith("* BYE")) throw new ImapError("BYE", "APPEND interrupted");
       }
-      if (tok.kind === "line" && tok.text.startsWith("* BYE")) {
-        await this.destroy();
-        throw new ImapError("BYE", tok.text);
-      }
+    } catch (error) {
+      if (error instanceof ImapError && (error.code === "NO" || error.code === "BAD")) throw error;
+      await this.destroy();
+      throw new ImapError("UNKNOWN", "APPEND outcome unknown, check the destination before retrying");
     }
   }
 
@@ -578,6 +636,10 @@ export class ImapSession {
   private async command(cmd: string, opName: string): Promise<ImapToken[]> {
     const tag = this.nextTag();
     await this.write(`${tag} ${cmd}\r\n`);
+    return this.collect(tag, opName);
+  }
+
+  private async collect(tag: string, opName: string): Promise<ImapToken[]> {
     const untagged: ImapToken[] = [];
     for (;;) {
       const tok = await this.nextToken();

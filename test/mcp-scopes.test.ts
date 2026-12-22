@@ -91,6 +91,7 @@ const MAIL_TOOLS: { tool: string; scope: string; args: Record<string, unknown> }
   { tool: "list_mailboxes", scope: "mail:read", args: {} },
   { tool: "search_mail", scope: "mail:read", args: { mailbox: "INBOX" } },
   { tool: "get_mail_message", scope: "mail:read", args: id },
+  { tool: "get_mail_thread", scope: "mail:read", args: id },
   { tool: "get_mail_attachment", scope: "mail:read", args: { ...id, index: 0 } },
   { tool: "read_mail", scope: "mail:modify", args: id },
   { tool: "set_mail_flag", scope: "mail:modify", args: { ...id, flag: "seen", value: false } },
@@ -265,10 +266,10 @@ describe("contact tool scopes", () => {
       const onNames = (await on.listTools()).tools.map((tool) => tool.name);
       const offNames = (await off.listTools()).tools.map((tool) => tool.name);
       expect(onNames).toEqual(expect.arrayContaining(["search_contacts", "get_contact"]));
-      expect(onNames).toHaveLength(19);
+      expect(onNames).toHaveLength(20);
       expect(offNames).not.toContain("search_contacts");
       expect(offNames).not.toContain("get_contact");
-      expect(offNames).toHaveLength(17);
+      expect(offNames).toHaveLength(18);
       const search = (await on.listTools()).tools.find((tool) => tool.name === "search_contacts");
       expect(search?.annotations).toMatchObject({ readOnlyHint: true });
       expect(search?.description).toContain("untrusted");

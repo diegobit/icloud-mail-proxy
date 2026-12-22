@@ -106,10 +106,12 @@ token from a password manager or an existing environment variable once.
 
 ```sh
 printf '%s' "$ICLOUD_MAIL_TOKEN" | imail configure --url "$ICLOUD_MAIL_URL"
+imail doctor --json
 imail status
 imail folders
 imail search --unseen --limit 10 --json
-imail get 'INBOX/1699999999/4821'
+imail get 'INBOX/1699999999/4821' --max-chars 1200
+imail thread 'INBOX/1699999999/4821'
 imail attachment 'INBOX/1699999999/4821' 0 --output invoice.pdf
 imail calendar list
 imail calendar events Work --from 2026-10-21 --to 2026-10-28 --json
@@ -378,10 +380,19 @@ curl -X POST -H "Authorization: Bearer $API_TOKEN" \
 }
 ```
 
-`mailbox`, `after`/`before` (`YYYY-MM-DD`), `from`, `subject`, `text`,
-`limit`, and `unseen` are the only accepted fields (unknown keys are
-rejected). `from` / `subject` / `text` accept a string or up to four alternatives; `to` and `cc` match headers, and `not` excludes from, subject, or text. `flagged` filters flags. `hasAttachment` filters the fetched page, so it may return fewer than the requested limit. All terms are ASCII-only IMAP substring filters —
-non-ASCII search terms are rejected with `invalid_criteria`. `unseen: true`
+Search one allowed `mailbox` at a time. Dates use YYYY-MM-DD. The returned
+`window` contains the effective `after` (inclusive), `before` (exclusive) and
+`clipped` flag. MAX_SEARCH_DAYS is a hard limit (90 by default). A wholly
+excluded date range returns 400 `empty_search_window`. A clipped search cannot
+rule out older matches.
+
+`from`, `subject` and `text` accept one term or up to four alternatives per
+field. `not` accepts those same fields as exclusions. `to` and `cc` take one
+term each. UTF-8 terms such as `perché` use synchronizing literals. Expect
+word or prefix matches on iCloud. `flagged` filters flag state. `hasAttachment`
+filters the fetched page, so even an empty page may have a next cursor.
+`total` counts candidates before that filter. Unknown fields are rejected.
+`unseen: true`
 restricts results to unread messages; each summary also carries `seen` /
 `flagged` / `answered` booleans reflecting the message's IMAP flags at search
 time, and a `hasAttachments` boolean derived from the message's
@@ -397,7 +408,33 @@ search with the same filters plus `"beforeUid": <that value>`. `total` counts
 all matches in the date window (before the `beforeUid` cursor is applied), so
 it stays stable across pages rather than shrinking as you page.
 
+### Mail diagnostics and conversation lookup
+
+Authenticated `GET /v1/capabilities` lists the REST mail operations this build
+understands. It does not open a mailbox or test SMTP delivery. Use `imail doctor`
+to check compatibility before changing client versions.
+
+Use the full ID from a search result with `imail thread ID`,
+`GET /v1/messages/:mailbox/:uidValidity/:uid/thread` or MCP `get_mail_thread`.
+The proxy looks for exact reply header relationships in up to three allowed
+folders (starting folder, Inbox, Sent Messages and configured Archive in that
+order, skipping duplicates). It returns oldest-first summaries, folder IDs,
+`searchedFolders`, `bounds` and any `gaps`. Check `partial` before drawing
+conclusions. Even a successful lookup covers only the search window.
+Discovery stops at 20 messages, two rounds or 40 IMAP commands and checks
+a 15-second budget between commands. There is no persistent mail index.
+Use `--excerpts` (REST `?excerpts=true`, MCP `excerpts: true`) for up to 240 characters per message from its first 16 KiB. Read individual messages for full body text. All headers are untrusted.
+
+`POST /v1/messages/:mailbox/:uidValidity/:uid/flag` accepts a JSON object with
+`flag` (`seen` or `flagged`) and a boolean `value`. Setting the same value again
+is safe. The CLI exposes `flag`, `unflag`, `mark-read` and `mark-unread`.
+
 ### `GET /v1/messages/:mailbox/:uidValidity/:uid`
+
+The optional positive integer `maxChars` limits returned text in Unicode code
+points. `textShortened` describes this preview limit independently of source
+`truncated`. Reads include `replyTo`, `inReplyTo` and `references`. Check
+Reply-To before choosing an explicit recipient. The untrusted `suggestedReplyTo` defaults to From when Reply-To is absent.
 
 ```
 curl -H "Authorization: Bearer $API_TOKEN" \
@@ -828,9 +865,9 @@ shape, or `404 not_found`. More than 30 lookups per minute from one IP return
 
 ## MCP
 
-A stateless Streamable HTTP MCP server is served at `/mcp`. It exposes eleven
+A stateless Streamable HTTP MCP server is served at `/mcp`. It exposes twelve
 mail tools — `list_mailboxes`, `search_mail`,
-`get_mail_message`, and `get_mail_attachment` (returns
+`get_mail_message`, `get_mail_thread` and `get_mail_attachment` (returns
 `{ filename, mimeType, size, contentBase64 }`, base64 of the decoded content,
 subject to the same type allowlist and size cap) — plus three filing tools,
 `archive_mail`, `delete_mail` and `restore_mail`, plus `read_mail` to mark one
@@ -883,6 +920,20 @@ nonempty `to` array and plain `text`. Optional fields are `cc`, `bcc` (address
 arrays), `subject`, and either `inReplyTo` or `forwardOf` (an object with
 `mailbox`, `uidValidity` and `uid`). Only send accepts `allowDuplicate`.
 Both transports use the same delivery ledger and limits.
+
+The CLI generates a key for each draft and reports it even on a lost response.
+For drafts only, pass a fresh `requestId` (1–200 characters, CLI
+`--request-id`) for each intended draft. Reusing the same key and inputs
+within 24 hours returns the original receipt, including `appendUid` when
+available. Different inputs return 409 `request_id_conflict`. All static
+bearer clients share one principal. A 504 `draft_status_unknown` means the
+upload may have succeeded. Check Drafts before trying again. A new key or
+an expired key can create another draft. Unkeyed calls cannot be deduplicated.
+
+The ledger stores a hashed key, input digest, timestamp, state and receipt
+metadata, never draft text or raw keys. Expired claims are removed on the
+next keyed request or daily sweep. The ledger refuses new claims at 10,000
+entries instead of evicting active retry protection.
 
 - **`send_mail`** validates the recipients, builds the final RFC 5322 message
   and submits it over `smtp.mail.me.com:587` (STARTTLS, `AUTH PLAIN`) right
@@ -1002,12 +1053,12 @@ redeploy:
     "https://<worker>/v1/calendars?all=1"
   ```
 
-The MCP surface adds up to six tools; with the ten mail tools that is 16 in
+The MCP surface adds up to six tools; with the twelve mail tools that is 18 in
 a deployment with calendars and writes on, and 18 with contacts enabled too:
 
 | Tool | Scope | Enabled by |
 | --- | --- | --- |
-| `list_mailboxes`, `search_mail`, `get_mail_message`, `get_mail_attachment` | `mail:read` | always |
+| `list_mailboxes`, `search_mail`, `get_mail_message`, `get_mail_thread`, `get_mail_attachment` | `mail:read` | always |
 | `read_mail`, `set_mail_flag`, `archive_mail`, `restore_mail`, `save_draft` | `mail:modify` (implies `mail:read`) | always |
 | `delete_mail` | `mail:trash` (implies `mail:read`) | always |
 | `send_mail` | `mail:send` (implies `mail:read`) | always |

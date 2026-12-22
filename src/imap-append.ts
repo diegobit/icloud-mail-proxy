@@ -6,6 +6,27 @@ import { ImapParseError, quoteImapString } from "./imap-parse";
 /** Flags the caller may set on an appended message. */
 const ALLOWED_FLAGS = new Set(["\\Draft", "\\Seen"]);
 
+/** The UID assigned by the server, from the APPENDUID response code. */
+export interface AppendUid {
+  uidValidity: number;
+  uid: number;
+}
+
+/**
+ * Extract `{uidValidity, uid}` from an APPENDUID response code:
+ * `A3 OK [APPENDUID 12345 67] appended`. Returns null when absent or malformed.
+ */
+export function parseAppendUid(responseText: string): AppendUid | null {
+  if (typeof responseText !== "string") return null;
+  const match = /^\S+ OK \[APPENDUID\s+(\d+)\s+(\d+)\]/i.exec(responseText);
+  if (!match) return null;
+  const uidValidity = Number(match[1]);
+  const uid = Number(match[2]);
+  if (!Number.isSafeInteger(uidValidity) || uidValidity <= 0) return null;
+  if (!Number.isSafeInteger(uid) || uid <= 0) return null;
+  return { uidValidity, uid };
+}
+
 /**
  * The command text that introduces an APPEND literal, without the tag or the
  * trailing CRLF (the session composes `A<n> <command>\r\n`):

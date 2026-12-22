@@ -243,7 +243,7 @@ export function parseFetchSections(tokens: ImapToken[]): FetchItem[] {
       ? flagsM[1].split(/\s+/).filter((f) => f.length > 0)
       : null;
     const sections: { name: string; bytes: Uint8Array }[] = [];
-    const re = /BODY\[([^\]]*)\]\s*LIT(\d+)/g;
+    const re = /BODY\[([^\]]*)\](?:<0>)?\s*LIT(\d+)/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(g.text)) !== null) {
       const li = Number(m[2]);

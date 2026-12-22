@@ -75,6 +75,7 @@ function endpoint() {
               { name: "list_mailboxes" },
               { name: "search_mail" },
               { name: "get_mail_message" },
+              { name: "get_mail_thread" },
               { name: "get_mail_attachment" },
               { name: "read_mail" },
               { name: "set_mail_flag" },

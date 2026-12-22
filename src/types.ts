@@ -110,6 +110,11 @@ export interface MessageDetail {
   cc: Address[];
   subject: string | null;
   messageId: string | null;
+  replyTo: Address[];
+  suggestedReplyTo: Address[];
+  inReplyTo: string | null;
+  references: string[];
+  textShortened: boolean;
   untrustedEmailContent: { text: string | null; textSource: "text" | "html" | null };
   attachments: AttachmentInfo[];
   // True when the message exceeded MAX_MESSAGE_BYTES and only its first bytes
@@ -141,6 +146,7 @@ export interface SearchParams {
 }
 
 export interface SearchResult {
+  window: { after: string; before: string | null; clipped: boolean };
   mailbox: string;
   uidValidity: number;
   // Total UIDs matched by the date-window/criteria, before the limit and the
