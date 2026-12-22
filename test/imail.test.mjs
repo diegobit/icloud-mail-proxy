@@ -153,3 +153,75 @@ it("normalizes CRLF in displayed bodies while escaping a lone carriage return", 
   const stdout = await cliOutput(data,"get","INBOX/1/1");
   expect(stdout).toContain("one\ntwo\nthree\\u000dfour");
 });
+
+function mockFolders(names, search) {
+  fetchMock.mockImplementation(async (url, init) => {
+    if (url.pathname === "/v1/mailboxes") return Response.json({mailboxes: names});
+    expect(url.pathname).toBe("/v1/search");
+    expect(init.method).toBe("POST");
+    const body = JSON.parse(init.body);
+    const page = search(body);
+    if (page instanceof Response) return page;
+    const {mailbox} = body;
+    const uidValidity = page.uidValidity ?? 42;
+    return Response.json({
+      mailbox, uidValidity, total: page.messages.length, nextBeforeUid: null, ...page,
+      messages: page.messages.map(m => ({mailbox, uidValidity, ...m})),
+    });
+  });
+}
+
+it("merges UID streams with a global limit and never loses deferred rows", async () => {
+  const rows = {
+    INBOX: [[9, "2026-03-04"], [8, "2026-03-01"], [7, "2026-03-05"]],
+    "Sent Messages": [[9, "2026-03-03"], [8, "2026-03-02"]],
+  };
+  mockFolders(Object.keys(rows), ({mailbox, beforeUid = Infinity, limit, ...filters}) => {
+    expect(filters).toEqual({subject:"perché", unseen:true});
+    const eligible = rows[mailbox].filter(([uid]) => uid < beforeUid);
+    const messages = eligible.slice(0,limit).map(([uid,date]) => ({uid,date}));
+    return {messages, nextBeforeUid: eligible.length > limit ? messages.at(-1).uid : null};
+  });
+  const args = ["search","--all-folders","--subject","perché","--unseen","--limit","2"];
+  const first = await execute(command(args));
+  expect(first.messages.map(m => m.id)).toEqual(["INBOX/42/9","Sent%20Messages/42/9"]);
+  const second = await execute(command([...args,"--cursor",first.nextCursor]));
+  expect(second.messages.map(m => m.id)).toEqual(["Sent%20Messages/42/8","INBOX/42/8"]);
+  const third = await execute(command([...args,"--cursor",second.nextCursor]));
+  expect(third.messages.map(m => m.id)).toEqual(["INBOX/42/7"]);
+  expect(third.nextCursor).toBeNull();
+  expect(third.partial).toBe(false);
+  await expect(execute(command([...args,"--flagged","--cursor",first.nextCursor]))).rejects.toThrow(/cursor/);
+});
+
+it("retries failed folders and advances empty filtered pages without replaying exhausted folders", async () => {
+  const args = ["search","--all-folders","--has-attachment"];
+  let failed = false;
+  mockFolders(["INBOX","Archive","Sent"], ({mailbox,beforeUid}) => {
+    if (mailbox === "Archive" && !failed) {
+      failed = true;
+      return Response.json({error:{code:"imap_error"}},{status:502});
+    }
+    if (mailbox === "INBOX" && !beforeUid) return {messages:[],nextBeforeUid:5,attachmentUnknownCount:1};
+    return {messages:[{uid:3}]};
+  });
+  const first = await execute(command(args));
+  expect(first).toMatchObject({partial:true,attachmentUnknownCount:1,messages:[{mailbox:"Sent"}]});
+  expect(first.folders).toContainEqual({mailbox:"Archive",error:"imap_error"});
+  const second = await execute(command([...args,"--cursor",first.nextCursor]));
+  expect(second).toMatchObject({partial:false,nextCursor:null});
+  expect(second.messages.map(m=>m.mailbox)).toEqual(["Archive","INBOX"]);
+});
+
+it("rejects ambiguous folder options, malformed cursors and changed UIDVALIDITY", async () => {
+  const args = ["search","--all-folders"];
+  expect(() => command([...args,"--folder","INBOX"])).toThrow();
+  expect(() => command([...args,"--before-uid","15"])).toThrow();
+  expect(() => command(["search","--cursor","bad"])).toThrow();
+  let uidValidity = 1;
+  mockFolders(["Archive"], () => ({messages:[],uidValidity,nextBeforeUid:5}));
+  await expect(execute(command([...args,"--cursor","bad"]))).rejects.toThrow(/cursor/);
+  const first = await execute(command(args));
+  uidValidity++;
+  await expect(execute(command([...args,"--cursor",first.nextCursor]))).rejects.toThrow(/identity/);
+});

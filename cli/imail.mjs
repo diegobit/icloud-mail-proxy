@@ -15,7 +15,16 @@ function format(data, request) {
     const rows = data.messages.map(m =>
       [m.id, m.date, m.seen ? " " : "*", m.from.map(f => f.address).join(", "), m.subject].map(field).join("\t"));
     const label = request.body?.hasAttachment === undefined ? "matches" : "candidates";
-    rows.push(`${rows.length} shown, ${data.total} ${label}`);
+    if (data.folders) {
+      const searched = data.folders.filter(f => !f.error && !f.exhausted).length;
+      rows.push(`${rows.length} shown, searched ${searched} of ${data.folders.length} folders on this page`);
+      for (const f of data.folders) {
+        if (f.error) rows.push(`Incomplete search — ${field(f.mailbox)}: ${field(f.error)}`);
+      }
+      if (data.nextCursor) rows.push("Repeat the search with --cursor " + data.nextCursor);
+    } else {
+      rows.push(`${rows.length} shown, ${data.total} ${label}`);
+    }
     if (data.attachmentUnknownCount) rows.push("Unknown attachment status on this page: " + data.attachmentUnknownCount);
     if (data.window?.clipped) rows.push("Search clipped to " + data.window.after + " onward");
     if (data.nextBeforeUid) rows.push("Next page with --before-uid " + data.nextBeforeUid);

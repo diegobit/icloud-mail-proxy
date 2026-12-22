@@ -4,10 +4,11 @@ import { parseArgs } from "node:util";
 export const help = `imail <command> [--json]
   configure --url HTTPS_ORIGIN       Read the API token from stdin
   doctor | status | folders
-  search [words...] [--folder NAME] [--from ADDRESS] [--subject TEXT] [--unseen]
+  search [words...] [--folder NAME | --all-folders] [--from ADDRESS] [--subject TEXT] [--unseen]
          [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N] [--before-uid N]
          [--to ADDRESS] [--cc ADDRESS] [--text TEXT] [--last-days N]
          [--flagged | --unflagged] [--has-attachment | --no-attachment]
+         With --all-folders, --limit applies across folders. Continue with --cursor TOKEN.
          Repeat --from, --subject or --text for alternatives (up to four).
          Exclude terms with --not-from, --not-subject or --not-text.
   thread ID [--excerpts] | flag ID | unflag ID | mark-unread ID
@@ -64,7 +65,7 @@ const compose = "to cc bcc subject body";
 const options = {
   doctor: "", thread: "excerpts", flag: "", unflag: "", "mark-unread": "",
   configure: "url", status: "", folders: "",
-  search: "folder from subject after before unseen limit before-uid to cc text last-days not-from not-text not-subject flagged unflagged has-attachment no-attachment",
+  search: "folder all-folders cursor from subject after before unseen limit before-uid to cc text last-days not-from not-text not-subject flagged unflagged has-attachment no-attachment",
   get: "max-chars", attachment: "output", archive: "", trash: "", restore: "", "mark-read": "",
   send: compose + " allow-duplicate", reply: compose + " allow-duplicate",
   forward: compose + " allow-duplicate", draft: compose + " in-reply-to forward-of request-id",
@@ -81,7 +82,7 @@ export function command(args, stdin) {
   const flags = { json: { type: "boolean" } };
   for (const key of options[cmd].split(" ").filter(Boolean)) {
     flags[key] = {
-      type: ["excerpts", "unseen", "allow-duplicate", "flagged", "unflagged", "has-attachment", "no-attachment"].includes(key) ? "boolean" : "string",
+      type: ["all-folders", "excerpts", "unseen", "allow-duplicate", "flagged", "unflagged", "has-attachment", "no-attachment"].includes(key) ? "boolean" : "string",
       multiple: (composing && recipients.includes(key)) ||
         (cmd === "search" && /^(not-)?(from|subject|text)$/.test(key)),
     };
@@ -114,7 +115,11 @@ export function command(args, stdin) {
   }
   if (v.limit !== undefined) v.limit = number(v.limit);
   if (cmd === "search") {
-    const body = { mailbox: v.folder ?? "INBOX" };
+    const allFolders = v["all-folders"];
+    check(!allFolders || (v.folder === undefined && v["before-uid"] === undefined),
+      "--all-folders cannot be combined with --folder or --before-uid");
+    check(v.cursor === undefined || (allFolders && v.cursor), "--cursor needs a token and --all-folders");
+    const body = allFolders ? {} : { mailbox: v.folder ?? "INBOX" };
     for (const key of ["to","cc","after","before","limit","unseen"]) {
       if (v[key] !== undefined) body[key] = v[key];
     }
@@ -140,6 +145,7 @@ export function command(args, stdin) {
       check(!(v[yes] && v[no]), "Conflicting --" + yes + " and --" + no);
       if (v[yes] || v[no]) body[field] = Boolean(v[yes]);
     }
+    if (allFolders) return { allFolders, cursor: v.cursor, body };
     return { path: "/v1/search", method: "POST", body };
   }
   if (cmd.startsWith("calendar ")) {

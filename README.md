@@ -110,6 +110,7 @@ imail doctor --json
 imail status
 imail folders
 imail search --unseen --limit 10 --json
+imail search --all-folders --last-days 7 --limit 10
 imail get 'INBOX/1699999999/4821' --max-chars 1200
 imail thread 'INBOX/1699999999/4821'
 imail attachment 'INBOX/1699999999/4821' 0 --output invoice.pdf
@@ -117,6 +118,16 @@ imail calendar list
 imail calendar events Work --from 2026-10-21 --to 2026-10-28 --json
 imail --help
 ```
+
+Search defaults to INBOX. Use `--all-folders` to search every folder listed by
+`imail folders` with one combined limit. The CLI merges results by date while
+preserving UID order within each folder, so dates can appear out of order.
+Copies in different folders retain separate IDs.
+
+Repeat the same search with `--cursor TOKEN` using the printed token or JSON
+`nextCursor`. Continue until it is null, even after an empty attachment-filtered
+page. If `partial` is true, check `folders` for errors. The next page retries
+failed folders. Use `--before-uid` only for single-folder searches.
 
 The token grants full owner access. Configuration stores it in plain text
 with mode 0600 at `$XDG_CONFIG_HOME/imail/config.json` (default
