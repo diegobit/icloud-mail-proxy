@@ -1,0 +1,4 @@
+interface:
+  display_name: "iCloud Mail and Calendar"
+  short_description: "Use imail for iCloud email and calendar events"
+  default_prompt: "Use $imail to check my unread iCloud mail and upcoming calendar events."

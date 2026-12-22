@@ -20,6 +20,8 @@ import {
   searchMail,
   type MutationAction,
 } from "./core";
+import { composeFields } from "./compose-schema";
+import { saveDraftFromTool, sendMailFromTool } from "./send";
 import { ImapError } from "./imap";
 import type { Env, SearchParams } from "./types";
 
@@ -62,6 +64,8 @@ const recurrenceBodySchema = z
     until: z.string().min(1).optional(),
   })
   .strict();
+const draftSchema = z.strictObject(composeFields);
+const sendSchema = draftSchema.extend({ allowDuplicate: z.boolean().optional() });
 
 const createEventBodySchema = z
   .object({
@@ -527,6 +531,17 @@ export async function handleRest(request: Request, env: Env): Promise<Response> 
     // GET /healthz
     if (request.method === "GET" && segments.length === 1 && segments[0] === "healthz") {
       return await handleHealthz(env);
+    }
+
+    if (request.method === "POST" && segments.length === 2 && segments[0] === "v1") {
+      if (segments[1] === "send") {
+        const input = sendSchema.parse(await readJsonBody(request));
+        return json(await sendMailFromTool(env, "bearer", input));
+      }
+      if (segments[1] === "drafts") {
+        const input = draftSchema.parse(await readJsonBody(request));
+        return json(await saveDraftFromTool(env, "bearer", input), 201);
+      }
     }
 
     // GET /v1/mailboxes

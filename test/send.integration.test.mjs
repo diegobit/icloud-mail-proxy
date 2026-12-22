@@ -4,6 +4,8 @@
 // 127.0.0.1/localhost). iCloud is never contacted: save_draft's APPEND and the
 // read path would need a fake IMAP server, so the live checks cover them.
 
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -163,6 +165,18 @@ describe("direct send end to end", () => {
     expect(result.isError).toBe(true);
     expect(result.text).toContain("mailbox_not_allowed");
   });
+
+  it("sends through the imail executable and shares the duplicate window with MCP", async () => {
+    const before = smtp.state.connections;
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      "cli/imail.mjs", "send", "--to", "marco@example.org", "--subject", "CLI", "--body", "Ciao", "--json",
+    ], { env: { ...process.env, ICLOUD_MAIL_URL: current.base, ICLOUD_MAIL_TOKEN: TOKEN_A } });
+    expect(JSON.parse(stdout)).toMatchObject({ status: "sent", recipients: 1 });
+    expect(smtp.last().completed).toBe(true);
+    const duplicate = await sendMail(current.base, TOKEN_A, { subject: "CLI", text: "Ciao" });
+    expect(duplicate.text).toContain("duplicate_send");
+    expect(smtp.state.connections).toBe(before + 1);
+  }, 60_000);
 
   it("sends immediately, once, with every envelope recipient and no Bcc header", async () => {
     const before = smtp.state.connections;

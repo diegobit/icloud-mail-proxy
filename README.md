@@ -92,6 +92,51 @@ the endpoint it prints and set up the MCP config for the client I tell you.
 Never ask me to paste credentials into the chat.
 ```
 
+## Local CLI for Codex, T3 Code and the terminal
+
+Run `scripts/install-cli.sh` with Node 22+ on your PATH. It links the CLI to
+`~/.local/bin/imail` and the skill to `~/.agents/skills/imail` (override with
+`BIN_DIR` and `SKILLS_DIR`). Keep this checkout in place and start a fresh
+agent session to discover the skill. Each command calls the Worker over HTTPS
+and exits. No MCP registration, local service or npm install is required.
+
+Set `ICLOUD_MAIL_URL` to the Worker origin without `/mcp` and
+`ICLOUD_MAIL_TOKEN` to its static API token. To persist them instead, pipe the
+token from a password manager or an existing environment variable once.
+
+```sh
+printf '%s' "$ICLOUD_MAIL_TOKEN" | imail configure --url "$ICLOUD_MAIL_URL"
+imail status
+imail folders
+imail search --unseen --limit 10 --json
+imail get 'INBOX/1699999999/4821'
+imail attachment 'INBOX/1699999999/4821' 0 --output invoice.pdf
+imail calendar list
+imail calendar events Work --from 2026-10-21 --to 2026-10-28 --json
+imail --help
+```
+
+The token grants full owner access. Configuration stores it in plain text
+with mode 0600 at `$XDG_CONFIG_HOME/imail/config.json` (default
+`~/.config/imail/config.json`). The saved token is bound to the configured
+origin. To remove it, delete that file. To uninstall, remove the two symlinks.
+
+Use the full `id` from search for get, mark-read, archive, trash, restore,
+reply and forward. Attachment downloads require a new file. Use `--json`
+for machine-readable output. Errors go to stderr with a nonzero exit code.
+Use `--body -` to read private or multiline message text from stdin.
+
+```sh
+imail draft --to reader@example.org --subject 'Review' --body - < message.txt
+imail calendar get Work "$resource_id" --json
+imail calendar update Work "$resource_id" --etag "$etag" --location 'Room 2'
+```
+
+Send, reply and forward deliver immediately and require explicit recipients.
+Drafts and sending require a Worker deployed with the REST routes below.
+Calendar edits require enabled writes and the exact ETag from get, including
+the quotes. Verify uncertain writes before trying again.
+
 ## Connect your agent
 
 Any MCP client with Streamable HTTP and custom headers works. Keep the token
@@ -831,7 +876,13 @@ claude mcp add --transport http icloud-mail https://icloud-mail.diegobit.com/mcp
 ## Sending mail
 
 The static bearer and OAuth grants holding `mail:send` can send; saving a draft
-needs `mail:modify`. Two tools do it:
+needs `mail:modify`.
+The REST API accepts `POST /v1/send` (200) and `POST /v1/drafts` (201)
+with the same inputs and results as the MCP tools below. Both require a
+nonempty `to` array and plain `text`. Optional fields are `cc`, `bcc` (address
+arrays), `subject`, and either `inReplyTo` or `forwardOf` (an object with
+`mailbox`, `uidValidity` and `uid`). Only send accepts `allowDuplicate`.
+Both transports use the same delivery ledger and limits.
 
 - **`send_mail`** validates the recipients, builds the final RFC 5322 message
   and submits it over `smtp.mail.me.com:587` (STARTTLS, `AUTH PLAIN`) right

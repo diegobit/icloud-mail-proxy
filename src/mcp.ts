@@ -14,6 +14,7 @@ import { createEvent, deleteEvent, updateEvent } from "./calendar-write";
 import { contactsEnabled, getContact, searchContacts } from "./contacts-core";
 import { ApiError, getAttachment, getMessage, listMailboxes, markMessageRead, mutateMessage, searchMail, setMailFlag } from "./core";
 import { ImapError } from "./imap";
+import { composeFields } from "./compose-schema";
 import { saveDraftFromTool, sendMailFromTool } from "./send";
 import { requireScope, type Authority, type ResourceScope } from "./scopes";
 import type { Env } from "./types";
@@ -673,22 +674,6 @@ export function buildServer(
         mutateMessage(env, "restore", args.mailbox, args.uidValidity, args.uid, { principal }),
       ),
   );
-
-  const parentRef = z.object({
-    mailbox: z.string().min(1).describe("Mailbox of the parent message, as returned by search_mail"),
-    uidValidity: z.number().int().positive(),
-    uid: z.number().int().positive(),
-  });
-
-  const composeFields = {
-    to: z.array(z.string().min(1)).min(1).describe('Recipients, each "Name <addr>" or a plain addr'),
-    cc: z.array(z.string().min(1)).optional().describe("Cc recipients"),
-    bcc: z.array(z.string().min(1)).optional().describe("Bcc recipients (envelope only, never a header)"),
-    subject: z.string().max(200).optional().describe("Subject; defaults to Re:/Fwd: of the parent"),
-    text: z.string().min(1).describe("Plain-text body (no HTML)"),
-    inReplyTo: parentRef.optional().describe("Reply to this message; adds threading headers"),
-    forwardOf: parentRef.optional().describe("Forward this message; quotes its text"),
-  };
 
   server.registerTool(
     "send_mail",
