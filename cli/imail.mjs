@@ -3,9 +3,8 @@ import { readFileSync } from "node:fs";
 import { command, help, messageId } from "./commands.mjs";
 import { configure, execute } from "./client.mjs";
 
-function format(data) {
+function format(data, request) {
   if (data.mailboxes) return data.mailboxes.map(field).join("\n");
-  if (data.calendars) return data.calendars.map(c => field(c.name)).join("\n");
   if (data.start && data.messages) {
     const rows = data.messages.map(m => [messageId(m.id), m.date, m.from, m.subject, m.untrustedExcerpt].map(field).join("\t"));
     rows.push("Searched " + data.searchedFolders.map(field).join(", ") + " since " + data.bounds.since);
@@ -15,7 +14,8 @@ function format(data) {
   if (data.messages) {
     const rows = data.messages.map(m =>
       [m.id, m.date, m.seen ? " " : "*", m.from.map(f => f.address).join(", "), m.subject].map(field).join("\t"));
-    rows.push(`${rows.length} shown, ${data.total} matches`);
+    const label = request.body?.hasAttachment === undefined ? "matches" : "candidates";
+    rows.push(`${rows.length} shown, ${data.total} ${label}`);
     if (data.attachmentUnknownCount) rows.push("Unknown attachment status on this page: " + data.attachmentUnknownCount);
     if (data.window?.clipped) rows.push("Search clipped to " + data.window.after + " onward");
     if (data.nextBeforeUid) rows.push("Next page with --before-uid " + data.nextBeforeUid);
@@ -30,6 +30,7 @@ function format(data) {
     rows.push(data.truncated ? "Truncated results" : `${rows.length} events`);
     return rows.join("\n");
   }
+  if (data.calendars) return data.calendars.map(c => field(c.name)).join("\n");
   return JSON.stringify(data, null, 2);
 }
 
@@ -49,7 +50,7 @@ try {
     const request = command(args, stdin);
     if (request.configure && process.stdin.isTTY) throw new Error("Pipe the API token on stdin");
     const result = request.configure ? configure(request.configure, stdin()) : await execute(request);
-    console.log(clean(json ? JSON.stringify(result) : format(result)));
+    console.log(clean(json ? JSON.stringify(result) : format(result, request)));
     if (args[0] === "doctor" && !result.ok) process.exitCode = 1;
   }
 } catch (e) {

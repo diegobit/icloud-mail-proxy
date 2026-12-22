@@ -115,29 +115,41 @@ it("preserves nested thread identities for follow-up reads", async () => {
   expect(result.messages[0].id).toEqual(id);
 });
 
-it("escapes terminal controls and direction overrides while preserving JSON data", async () => {
+async function cliOutput(data, ...args) {
   const {spawnSync} = await import("node:child_process");
+  const source = `globalThis.fetch = async () => Response.json(${JSON.stringify(data)});
+    process.argv = ["node","imail",...process.argv.slice(1)];
+    await import("./cli/imail.mjs");`;
+  const run = spawnSync(process.execPath, ["--input-type=module","-e",source,"--",...args], {encoding:"utf8"});
+  expect(run.status,run.stderr).toBe(0);
+  return run.stdout;
+}
+
+it("prints event rows when the response also lists the searched calendars", async () => {
+  const data = {calendars:["Work"], events:[{resourceId:"meeting.ics",summary:"Planning"}]};
+  expect(await cliOutput(data, "calendar","events","Work","--from","2026-01-01","--to","2026-01-02")).toContain("Planning");
+  expect(await cliOutput({calendars:[{name:"Work"}]}, "calendar","list")).toBe("Work\n");
+});
+
+it.each(["--has-attachment","--no-attachment"])("labels totals before %s filtering as candidates", async flag => {
+  const output = await cliOutput({messages:[],total:100,nextBeforeUid:12},"search",flag);
+  expect(output).toContain("0 shown, 100 candidates");
+  expect(output).toContain("--before-uid 12");
+});
+
+it("escapes terminal controls and direction overrides while preserving JSON data", async () => {
   const subject = "file\u202egpj.exe\nsecond\tfield\u009b";
   const data = {messages:[{mailbox:"INBOX",uidValidity:1,uid:2,subject,from:[]}],total:1};
-  const source = `globalThis.fetch = async () => Response.json(${JSON.stringify(data)});
-    process.argv = ["node","imail","search",...process.argv.slice(1)];
-    await import("./cli/imail.mjs");`;
   for (const json of [true,false]) {
-    const run = spawnSync(process.execPath, ["--input-type=module","-e",source,"--",...(json ? ["--json"] : [])], {encoding:"utf8"});
-    expect(run.status,run.stderr).toBe(0);
-    expect(run.stdout).not.toMatch(/[\u202e\u009b]/);
-    if (json) expect(JSON.parse(run.stdout).messages[0].subject).toBe(subject);
-    else expect(run.stdout.trim().split("\n")).toHaveLength(2);
+    const stdout = await cliOutput(data,"search",...(json ? ["--json"] : []));
+    expect(stdout).not.toMatch(/[\u202e\u009b]/);
+    if (json) expect(JSON.parse(stdout).messages[0].subject).toBe(subject);
+    else expect(stdout.trim().split("\n")).toHaveLength(2);
   }
 });
 
 it("normalizes CRLF in displayed bodies while escaping a lone carriage return", async () => {
-  const {spawnSync} = await import("node:child_process");
   const data = {untrustedEmailContent:{text:"one\r\ntwo\r\nthree\rfour"}};
-  const source = `globalThis.fetch = async () => Response.json(${JSON.stringify(data)});
-    process.argv = ["node","imail","get","INBOX/1/1"];
-    await import("./cli/imail.mjs");`;
-  const run = spawnSync(process.execPath, ["--input-type=module","-e",source], {encoding:"utf8"});
-  expect(run.status,run.stderr).toBe(0);
-  expect(run.stdout).toContain("one\ntwo\nthree\\u000dfour");
+  const stdout = await cliOutput(data,"get","INBOX/1/1");
+  expect(stdout).toContain("one\ntwo\nthree\\u000dfour");
 });
