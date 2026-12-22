@@ -419,6 +419,11 @@ export async function getMailThread(
       }
       let frontier = enqueueTargets(initialCandidates, knownTargets);
 
+      // A general References search also finds every descendant. Reserve
+      // the original before newer replies can consume the candidate budget.
+      const original = rootParsed.references[0] ?? rootParsed.inReplyTo;
+      let originalNode: Node | undefined;
+      let lookupOriginal = original !== null && original !== rootParsed.messageId;
       let rounds = 0;
       try {
         while (frontier.length > 0) {
@@ -426,12 +431,12 @@ export async function getMailThread(
             addGap({ reason: "expansion_limit" });
             break;
           }
-          rounds += 1;
-          const roundTargets = frontier;
-          frontier = [];
-          const roundNew: Node[] = [];
+          const roundTargets = lookupOriginal && original ? [original] : frontier;
+          if (!lookupOriginal) rounds += 1;
+          const roundNew: Node[] = rounds === 1 && originalNode ? [originalNode] : [];
 
           for (const folder of folderStates) {
+            if (lookupOriginal && originalNode) break;
             if (!folder.enabled || folder.searchFailed) continue;
             if (!(await ensureSelected(folder))) continue;
 
@@ -441,7 +446,9 @@ export async function getMailThread(
               consumeCommand();
               let rawUids: number[];
               try {
-                rawUids = await session.uidSearch(searchCriteria(since, targetId));
+                rawUids = await session.uidSearch(lookupOriginal
+                  ? `SINCE ${toImapDate(since)} HEADER Message-ID ${quoteImapString(targetId)}`
+                  : searchCriteria(since, targetId));
               } catch (e) {
                 if (e instanceof ImapError && e.code === "BYE") throw e;
                 if (e instanceof ImapError && e.code === "TIMEOUT") {
@@ -516,7 +523,8 @@ export async function getMailThread(
                   }
                 }
                 if (!cached.parsed) continue;
-                if (!matchesTarget(cached.parsed, targetId)) continue;
+                // HEADER can match substrings. Confirm the parsed ID.
+                if (lookupOriginal ? cached.parsed.messageId !== targetId : !matchesTarget(cached.parsed, targetId)) continue;
 
                 const id: ThreadId = {
                   mailbox: folder.mailbox,
@@ -524,6 +532,10 @@ export async function getMailThread(
                   uid: candidateUid,
                 };
                 const { node, added } = addNode(cached.parsed, id);
+                if (lookupOriginal) {
+                  originalNode = node;
+                  break;
+                }
                 if (added) {
                   roundNew.push(node);
                   if (nodes.size >= THREAD_LIMITS.maxMessages) {
@@ -535,6 +547,10 @@ export async function getMailThread(
             }
           }
 
+          if (lookupOriginal) {
+            lookupOriginal = false;
+            continue;
+          }
           const nextCandidates: string[] = [];
           for (const node of roundNew) {
             const p = node.parsed;
@@ -633,8 +649,10 @@ export async function getMailThread(
       while (size() + 5 > THREAD_LIMITS.maxOutputBytes) {
         result.partial = true;
         addGap({ reason: "output_budget" });
-        if (result.messages.length > 1) {
-          result.messages.splice(sameId(result.messages[0].id, rootId) ? 1 : 0, 1);
+        const removable = result.messages.findIndex(({id}) =>
+          !sameId(id, rootId) && (!originalNode || !sameId(id, originalNode.ids[0])));
+        if (removable !== -1) {
+          result.messages.splice(removable, 1);
         } else if (gaps.length > 1) {
           gaps.splice(0, 1);
         } else {

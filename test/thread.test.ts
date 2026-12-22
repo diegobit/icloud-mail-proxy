@@ -63,6 +63,7 @@ function mockSession(
       if (!folder || target === null) return [];
       return Object.entries(folder.messages)
         .filter(([, h]) => {
+          if (!criteria.includes(" OR HEADER")) return h.messageId === target;
           return (
             h.messageId === target ||
             h.inReplyTo === target ||
@@ -159,6 +160,7 @@ describe("getMailThread", () => {
     const criteria = session.uidSearch.mock.calls.map(([c]) => c);
     expect(criteria.length).toBeGreaterThan(0);
     for (const c of criteria) {
+      if (/^SINCE \S+ HEADER Message-ID "<parent@example\.com>"$/.test(c)) continue;
       expect(c).toMatch(
         /^SINCE \d{2}-[A-Z][a-z]{2}-\d{4} OR HEADER Message-ID ".*" OR HEADER In-Reply-To ".*" HEADER References ".*"$/,
       );
@@ -701,4 +703,34 @@ it("retains the original and latest reply across Inbox and Sent within the disco
     expect(result.messages.map(m => m.id.uid)).toEqual(expect.arrayContaining([1, start, count]));
     expect(result.bounds.commandsUsed).toBeLessThanOrEqual(THREAD_LIMITS.maxCommands);
   }
+});
+
+it.each([
+  ["INBOX", 21, false],
+  ["Archive", 21, false],
+  ["Sent Messages", 25, false],
+  ["INBOX", 20, true],
+] as const)("preserves the original in %s when opened from reply %i (large headers: %s)", async (origin, count, large) => {
+  const fixtures: Record<string, FolderFixture> = {
+    INBOX: {uidValidity: 1, messages: {}},
+    Archive: {uidValidity: 2, messages: {}},
+    "Sent Messages": {uidValidity: 3, messages: {}},
+  };
+  const references: string[] = [];
+  for (let i = 1; i <= count; i++) {
+    const id = `<m${i}@test>`;
+    const folder = i === 1 ? origin : count === 25 && i % 2 === 0 ? "Sent Messages" : "INBOX";
+    fixtures[folder].messages[i] = headers(id, {
+      references: [...references], inReplyTo: references.at(-1) ?? null,
+      date: new Date(Date.UTC(2026, 11, i)).toISOString(),
+      ...(large && {subject:"S".repeat(300), from:"F".repeat(300)}),
+    });
+    references.push(id);
+  }
+  mockSession(fixtures);
+  const result = await getMailThread(env, "INBOX", 1, count);
+  expect(result.messages[0].messageId).toBe("<m1@test>");
+  expect(result.messages.at(-1)?.id.uid).toBe(count);
+  expect(result.bounds.commandsUsed).toBeLessThanOrEqual(THREAD_LIMITS.maxCommands);
+  expect(result.partial).toBe(true);
 });
